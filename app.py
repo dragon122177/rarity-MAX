@@ -12,6 +12,7 @@ from PIL import Image, ImageTk
 import core
 import catalog
 import native_evidence
+import native_route
 
 class Studio(tk.Tk):
     def __init__(self):
@@ -380,6 +381,7 @@ def main():
     p=subs.add_parser("catalog-search");p.add_argument("--database",required=True);p.add_argument("--user-db");p.add_argument("--query",default="");p.add_argument("--output",required=True)
     p=subs.add_parser("export-mod");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
     p=subs.add_parser("export-global");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
+    p=subs.add_parser("stage-stock");p.add_argument("source");p.add_argument("profiles",nargs="+");p.add_argument("--metadata");p.add_argument("--output",required=True)
     p=subs.add_parser("compose-global");p.add_argument("--request",required=True);p.add_argument("--output",required=True)
     a=parser.parse_args()
     try:
@@ -396,6 +398,8 @@ def main():
             from dataclasses import asdict
             core.write_json(a.output,[asdict(c) for c in catalog.Catalog(a.database,a.user_db).search(a.query)])
         elif a.cmd=="export-global":core.write_json(a.output,core.export_global_mod(core.read_json(a.profile),a.name))
+        elif a.cmd=="stage-stock":
+            print(json.dumps(native_route.stage(a.source,a.profiles,a.output,a.metadata),ensure_ascii=False))
         elif a.cmd=="compose-global":
             request=core.read_json(a.request)
             if request.get("version")!=core.VERSION:raise ValueError("Unsupported manager request")
