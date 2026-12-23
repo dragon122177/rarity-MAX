@@ -1,0 +1,316 @@
+"""Data-only finish profiles and a staged Unity composer. Never writes live game files."""
+import base64
+import copy
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import tempfile
+from pathlib import Path
+from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageOps
+
+VERSION = 1
+STYLE_NAMES = {"normal": ("NormalStyle",), "glossy": ("ShineStyle",), "royal": ("RoyalStyle", "SecretStyle")}
+GHOST = {"_HighlightAmp": 2, "_HighlightRotation": -45, "_HoloBrightness": 1,
+         "_IllustBrightness": 0, "_IllustContrast": -2, "_IllustHoloPower": 3}
+PRESETS = {
+    "native-normal": {"name":"Normal (native)", "native":"normal"},
+    "native-glossy": {"name":"Glossy (native)", "native":"glossy"},
+    "native-royal": {"name":"Royal (native)", "native":"royal"},
+    "royal-visual": {"name":"Royal-inspired (static)", "native":"royal", "pattern":"rainbow",
+                     "colors":["#ffe792","#b3e9ed","#dcb6ff","#ffffff"], "strength":0.38},
+    "ghost": {"name":"Ghost", "native":"glossy", "floats":GHOST,
+              "pattern":"rainbow", "colors":["#e4e8f5","#a7b7d4","#ffffff"], "strength":0.50},
+    "diamond": {"name":"Diamond", "native":"royal", "pattern":"diamond",
+                "colors":["#a0d8ed","#ffffff","#7383ad"], "strength":0.44},
+    "ruby": {"name":"Ruby", "native":"royal", "pattern":"diamond",
+             "colors":["#59162a","#ed647c","#ffe1e8"], "strength":0.42},
+    "platinum": {"name":"Platinum", "native":"glossy", "pattern":"lines",
+                 "colors":["#767c8a","#ffffff","#b6c5d5"], "strength":0.38},
+}
+PATTERNS = ("none", "diamond", "rainbow", "lines", "stars")
+MAX_IMAGE = 8 * 1024 * 1024
+MAX_PIXELS = 16_777_216
+
+def initial_profile():
+    return {"format":"VCVH.RarityProfile", "version":VERSION,
+            "presets":copy.deepcopy(PRESETS), "assignments":[], "global":[]}
+
+def read_json(path):
+    p = Path(path)
+    if p.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("JSON exceeds 64 MiB")
+    return json.loads(p.read_text(encoding="utf-8-sig"))
+
+def write_json(path, value):
+    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False)+"\n", encoding="utf-8")
+
+def require_id(value):
+    if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+        raise ValueError(f"Invalid identifier: {value!r}")
+    return value
+
+def finite(x):
+    if isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or abs(x)>1e6:
+        raise ValueError("Expected finite numeric property")
+    return float(x)
+
+def embedded_image(data):
+    if not isinstance(data,str) or len(data)>MAX_IMAGE*2:
+        raise ValueError("Embedded image exceeds limit")
+    raw=base64.b64decode(data,validate=True)
+    if len(raw)>MAX_IMAGE: raise ValueError("Embedded image exceeds limit")
+    with Image.open(io.BytesIO(raw)) as im:
+        if im.width*im.height>MAX_PIXELS: raise ValueError("Embedded image exceeds pixel limit")
+        return im.convert("RGBA")
+
+def validate_profile(p):
+    if p.get("format")!="VCVH.RarityProfile" or p.get("version")!=VERSION:
+        raise ValueError("Unsupported rarity profile")
+    presets=p["presets"]
+    for key,v in presets.items():
+        require_id(key)
+        if v["native"] not in STYLE_NAMES: raise ValueError("Unknown native style")
+        if v.get("pattern","none") not in PATTERNS: raise ValueError("Unknown pattern")
+        colors=v.get("colors",["#ffffff"])
+        if not 1<=len(colors)<=16: raise ValueError("Expected 1-16 colors")
+        for color in colors: ImageColor.getrgb(color)
+        if not 0<=finite(v.get("strength",.4))<=1: raise ValueError("Strength must be 0-1")
+        for k,x in v.get("floats",{}).items():
+            require_id(k); finite(x)
+        for k,x in v.get("materialColors",{}).items():
+            require_id(k)
+            if not isinstance(x,list) or len(x)!=4: raise ValueError("Material color is RGBA")
+            for c in x: finite(c)
+        if v.get("image"): embedded_image(v["image"])
+    for a in p["assignments"]:
+        require_id(a["cardId"])
+        if a.get("modId"): require_id(a["modId"])
+        if a["preset"] not in presets: raise ValueError("Unknown preset")
+    for a in p["global"]:
+        if a["slot"] not in STYLE_NAMES or a["preset"] not in presets:
+            raise ValueError("Unknown global slot or preset")
+    return p
+
+def hash_file(path):
+    h=hashlib.sha256()
+    with open(path,"rb") as f:
+        for block in iter(lambda:f.read(1024*1024),b""): h.update(block)
+    return h.hexdigest()
+
+def bundle(path):
+    import UnityPy
+    env=UnityPy.load(str(path))
+    roots=list(env.files.values())
+    if len(roots)!=1 or type(roots[0]).__name__!="BundleFile" or roots[0].signature!="UnityFS":
+        raise ValueError("Expected a single UnityFS bundle")
+    return env,roots[0]
+
+def asset_name(o):
+    return Path(o.assets_file.name).name
+
+def objects(env, type_name, name=None, asset=None):
+    for o in env.objects:
+        if o.type.name!=type_name or (asset and asset_name(o)!=asset): continue
+        try:
+            # peek_name avoids decoding texture pixel data and unrelated material trees.
+            n=o.peek_name() or o.read().m_Name
+        except Exception:
+            n=o.read().m_Name
+        if name is None or n==name: yield o,n
+
+def one(env, type_name, name, asset=None):
+    found=list(objects(env,type_name,name,asset))
+    if len(found)!=1: raise ValueError(f"{type_name} {name!r}: {len(found)} matches; expected exactly one")
+    return found[0][0]
+
+def native_slots(env):
+    found={}
+    for slot,names in STYLE_NAMES.items():
+        hits=[o for n in names for o,_ in objects(env,"Material",n,"resources.assets")]
+        if len(hits)==1: found[slot]=hits[0]
+    return found
+
+def inventory(path):
+    env,_=bundle(path)
+    slots=native_slots(env)
+    return {"native":{slot:{"name":o.read_typetree()["m_Name"],
+                "floats":dict(o.read_typetree()["m_SavedProperties"]["m_Floats"]),
+                "materialColors":{k:[v[c] for c in ("r","g","b","a")] for k,v in o.read_typetree()["m_SavedProperties"]["m_Colors"]}}
+                for slot,o in slots.items()},
+            "textures":[{"name":n,"asset":asset_name(o)} for o,n in objects(env,"Texture2D")]}
+
+def color_map(n, colors):
+    palette=[ImageColor.getrgb(x)[:3] for x in colors]
+    if len(palette)==1: return palette* n
+    result=[]
+    for i in range(n):
+        t=i/max(n-1,1)*(len(palette)-1); j=min(int(t),len(palette)-2); f=t-j
+        result.append(tuple(round(a+(b-a)*f) for a,b in zip(palette[j],palette[j+1])))
+    return result
+
+def pattern(size, preset):
+    w,h=size
+    if w*h>MAX_PIXELS: raise ValueError("Texture exceeds pixel limit")
+    if preset.get("image"):
+        return embedded_image(preset["image"]).resize(size,Image.Resampling.LANCZOS)
+    kind=preset.get("pattern","none")
+    colors=preset.get("colors",["#ffffff"])
+    img=Image.new("RGBA",size,(0,0,0,0))
+    d=ImageDraw.Draw(img)
+    if kind=="none": return img
+    step=max(12,min(w,h)//10)
+    lookup=color_map(256,colors)
+    if kind=="rainbow":
+        for x in range(-h,w):
+            color=lookup[int(((x+h)%max(w,1))/max(w,1)*255)]
+            d.line((x,0,x+h,h),fill=(*color,255),width=2)
+    elif kind=="diamond":
+        for y in range(-step,h+step,step):
+            for x in range(-step,w+step,step):
+                xx=x+(step//2 if (y//step)%2 else 0)
+                pts=[(xx,y-step//2),(xx+step//2,y),(xx,y+step//2),(xx-step//2,y)]
+                c=lookup[((x+y)*11)%256]
+                d.polygon(pts,fill=(*c,100),outline=(*lookup[255],190))
+                d.line((xx,y-step//2,xx,y+step//2),fill=(*lookup[0],150))
+    elif kind=="lines":
+        for x in range(-h,w,step):
+            d.line((x,0,x+h,h),fill=(*lookup[(x*7)%256],220),width=max(1,step//8))
+    elif kind=="stars":
+        for y in range(step//2,h,step):
+            for x in range(step//2,w,step):
+                xx=x+(step//3 if (y//step)%2 else 0)
+                r=max(2,step//5); c=lookup[(x+y)%256]
+                d.polygon([(xx,y-r),(xx+1,y-1),(xx+r,y),(xx+1,y+1),(xx,y+r),(xx-1,y+1),(xx-r,y),(xx-1,y-1)],fill=(*c,210))
+    return img
+
+def bake(image,preset):
+    original=image.convert("RGBA")
+    if preset.get("pattern","none")=="none" and not preset.get("image"):
+        raise ValueError("Native finish needs a verified material route; no static pattern is defined")
+    if preset.get("name","").casefold()=="ghost":
+        rgb=ImageEnhance.Color(original.convert("RGB")).enhance(.20).convert("RGBA")
+        rgb.putalpha(original.getchannel("A"))
+    else: rgb=original.copy()
+    overlay=pattern(rgb.size,preset)
+    overlay.putalpha(overlay.getchannel("A").point(lambda a:round(a*preset.get("strength",.4))))
+    result=Image.alpha_composite(rgb,overlay)
+    result.putalpha(original.getchannel("A"))
+    return result
+
+def update_properties(tree,preset):
+    sheet=tree["m_SavedProperties"]
+    for group,requested in (("m_Floats",preset.get("floats",{})),("m_Colors",preset.get("materialColors",{}))):
+        pairs=sheet[group]
+        names=[k for k,_ in pairs]
+        missing=[k for k in requested if names.count(k)!=1]
+        if missing: raise ValueError("Missing/ambiguous shader properties: "+", ".join(missing))
+        sheet[group]=[(k, (dict(zip(("r","g","b","a"),requested[k])) if group=="m_Colors" else finite(requested[k])) if k in requested else v) for k,v in pairs]
+    return tree
+
+def texture_update(o,image):
+    t=o.read()
+    if image.size!=(t.m_Width,t.m_Height): raise ValueError("Texture dimensions must remain unchanged")
+    t.set_image(image,target_format=t.m_TextureFormat,mipmap_count=t.m_MipCount or 1)
+    t.save()
+
+def apply_global(env, edits):
+    slots=native_slots(env)
+    required={s for slot,p in edits for s in (slot,p["native"])}
+    if not required.issubset(slots): raise ValueError("Native materials absent or ambiguous; use the current clean Unity bundle")
+    if len({s for s,_ in edits})!=len(edits): raise ValueError("Conflicting global slots")
+    source={k:o.read_typetree() for k,o in slots.items()}
+    pending=[]; textures={}
+    for slot,p in edits:
+        o=slots[slot]; tree=copy.deepcopy(source[p["native"]])
+        tree["m_Name"]=source[slot]["m_Name"]
+        update_properties(tree,p)
+        pending.append((o,tree))
+        if p.get("image") or p.get("pattern","none")!="none":
+            refs=dict(tree["m_SavedProperties"]["m_TexEnvs"])
+            ref=refs.get("_HoloTex",{}).get("m_Texture",{})
+            if ref.get("m_FileID")!=0: raise ValueError("External hologram texture is not supported")
+            hits=[x for x in env.objects if x.assets_file is o.assets_file and x.type.name=="Texture2D" and x.path_id==ref.get("m_PathID")]
+            if len(hits)!=1: raise ValueError("Unable to resolve hologram texture")
+            target=hits[0]; key=(asset_name(target),target.path_id)
+            if key in textures and textures[key][1]!=p: raise ValueError("Conflicting shared hologram textures")
+            # A changed texture can also be referenced outside these materials; global scope is explicit.
+            textures[key]=(target,p)
+    for o,t in pending: o.save_typetree(t)
+    for o,p in textures.values():
+        t=o.read(); texture_update(o,pattern((t.m_Width,t.m_Height),p))
+    return [(asset_name(o),o.path_id,"Material") for o,_ in pending]+[(asset_name(o),o.path_id,"Texture2D") for o,_ in textures.values()]
+
+def resolve(profiles, active_mods):
+    cards={}; global_edits={}
+    for profile in profiles:
+        validate_profile(profile)
+        for a in profile["assignments"]:
+            if a.get("modId") and a["modId"] not in active_mods: continue
+            cards[a["cardId"]]=profile["presets"][a["preset"]]
+        for a in profile["global"]:
+            global_edits[a["slot"]]=profile["presets"][a["preset"]]
+    return cards,global_edits
+
+def compose(plan, destination):
+    """Plan is trusted manager input; imported profiles contain no filesystem paths."""
+    if plan.get("version")!=VERSION: raise ValueError("Unsupported plan version")
+    dest=Path(destination).resolve()
+    if dest.exists(): raise ValueError("Output directory must not exist")
+    profiles=[read_json(p) for p in plan["profiles"]]
+    cards,globals_=resolve(profiles,set(plan.get("activeMods",[])))
+    jobs={}; unmatched=set(cards)
+    def add(source,output,kind,value):
+        source=Path(source).resolve()
+        if not source.is_file(): raise ValueError(f"Missing source: {source}")
+        # Flat staged outputs, mapped to canonical destinations only by manager.
+        require_id(output)
+        if ":" in output or output in (".","..") or output.lower()=="receipt.json" or output.endswith(".") or output.split(".")[0].upper() in {"CON","PRN","AUX","NUL",*[f"COM{i}" for i in range(1,10)],*[f"LPT{i}" for i in range(1,10)]}: raise ValueError("Invalid output name")
+        if any(o.casefold()==output.casefold() and o!=output for o in jobs): raise ValueError("Case-insensitive output collision")
+        if output in jobs and jobs[output]["source"]!=source: raise ValueError("Output name collision")
+        j=jobs.setdefault(output,{"source":source,"global":[],"cards":[]})
+        j[kind].append(value)
+    if globals_:
+        entry=plan.get("unity")
+        if not entry: raise ValueError("Global edits need a current clean Unity source")
+        for slot,p in globals_.items(): add(entry["source"],entry["output"],"global",(slot,p))
+    for a in plan.get("cards",[]):
+        cid=a["cardId"]
+        if cid not in cards: continue
+        if cid not in unmatched: raise ValueError("Duplicate selected card mapping: "+cid)
+        unmatched.remove(cid)
+        add(a["source"],a["output"],"cards",(a,cards[cid]))
+    if unmatched: raise ValueError("No exact source mapping for: "+", ".join(sorted(unmatched)))
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".rarity-",dir=dest.parent) as tmp:
+        staging=Path(tmp)/"outputs"; staging.mkdir()
+        receipt={"version":VERSION,"outputs":[]}
+        for output,j in jobs.items():
+            source=j["source"]; before=hash_file(source)
+            env,root=bundle(source); changed=[]; seen=set()
+            if j["global"]: changed+=apply_global(env,j["global"])
+            for a,p in j["cards"]:
+                if j["global"]: raise ValueError("Card textures and global styles must use separate sources")
+                o=one(env,"Texture2D",a["texture"],a.get("asset"))
+                key=(asset_name(o),o.path_id)
+                if key in seen: raise ValueError("Two cards target the same texture")
+                seen.add(key)
+                t=o.read(); texture_update(o,bake(t.image,p))
+                changed.append((*key,"Texture2D"))
+            out=staging/output
+            out.write_bytes(root.save(packer="lz4"))
+            check,_=bundle(out)
+            for asset,pid,kind in changed:
+                hits=[o for o in check.objects if asset_name(o)==asset and o.path_id==pid and o.type.name==kind]
+                if len(hits)!=1: raise ValueError("Reopen verification failed")
+                original=[o for o in env.objects if asset_name(o)==asset and o.path_id==pid and o.type.name==kind][0]
+                if original.data is None or hits[0].get_raw_data()!=original.data: raise ValueError("Serialized object verification failed")
+            if hash_file(source)!=before: raise ValueError("Source changed during composition")
+            receipt["outputs"].append({"name":output,"sourceSha256":before,"sha256":hash_file(out),"objects":changed,
+                "cardIds":[a["cardId"] for a,_ in j["cards"]],"globalSlots":[s for s,_ in j["global"]]})
+        write_json(staging/"receipt.json",receipt)
+        if dest.exists(): raise ValueError("Output directory appeared during composition")
+        os.rename(staging,dest)
+    return receipt
