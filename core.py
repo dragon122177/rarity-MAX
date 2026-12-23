@@ -12,15 +12,25 @@ from pathlib import Path
 from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageOps
 
 VERSION = 1  # local staging plan / editable profile
-MODULE_VERSION = 2
-ORIGINAL_RARITIES = ("normal", "glossy", "royal", "millennium", "all")
-STYLE_NAMES = {"normal": ("NormalStyle",), "glossy": ("ShineStyle",), "royal": ("RoyalStyle", "SecretStyle"), "millennium": ("MilleniumStyle", "MillenniumStyle")}
+MODULE_VERSION = 3
+LEGACY_SLOTS = ("normal", "glossy", "royal", "millennium")
+STYLE_NAMES = {"normal": ("NormalStyle",), "glossy": ("ShineStyle",), "royal": ("RoyalStyle", "SecretStyle"),
+               "millennium": ("MilleniumStyle", "MillenniumStyle"),
+               "manga-glossy": ("MangaShineStyle",), "manga-royal": ("MangaRoyalStyle",)}
+ORIGINAL_RARITIES = (*STYLE_NAMES, "all-native")
+LEGACY_RARITIES = (*LEGACY_SLOTS, "all")
+def expand_original(selector):
+    # 'all' retains its historic meaning even when an older module is re-exported.
+    return LEGACY_SLOTS if selector == "all" else tuple(STYLE_NAMES) if selector == "all-native" else (selector,)
+
 GHOST = {"_HighlightAmp": 2, "_HighlightRotation": -45, "_HoloBrightness": 1,
          "_IllustBrightness": 0, "_IllustContrast": -2, "_IllustHoloPower": 3}
 PRESETS = {
     "native-normal": {"name":"Normal (native)", "native":"normal"},
     "native-glossy": {"name":"Glossy (native)", "native":"glossy"},
     "native-royal": {"name":"Royal (native)", "native":"royal"},
+    "native-manga-glossy": {"name":"Manga Glossy (native)", "native":"manga-glossy"},
+    "native-manga-royal": {"name":"Manga Royal (native)", "native":"manga-royal"},
     "millennium-visual": {"name":"Millennium-inspired (static)", "native":"millennium", "pattern":"diamond",
                           "colors":["#a88327","#f7dc85","#fff9d3"], "strength":0.42},
     "native-millennium": {"name":"Millennium (native)", "native":"millennium"},
@@ -73,23 +83,25 @@ def embedded_image(data):
         return im.convert("RGBA")
 
 def validate_profile(p):
-    if p.get("format")!="VCVH.RarityProfile" or p.get("version") not in (VERSION, MODULE_VERSION):
+    if p.get("format")!="VCVH.RarityProfile" or p.get("version") not in (VERSION, 2, MODULE_VERSION):
         raise ValueError("Unsupported rarity profile")
-    if p["version"] == MODULE_VERSION and p.get("scope") not in ("cards","global"):
-        raise ValueError("Version 2 requires an explicit module scope")
-    if p.get("scope")=="global" and (p["version"]!=MODULE_VERSION or p["assignments"] or not p["global"]):
+    if p["version"] >= 2 and p.get("scope") not in ("cards","global"):
+        raise ValueError("Native module requires an explicit module scope")
+    if p.get("scope")=="global" and (p["version"]<2 or p["assignments"] or not p["global"]):
         raise ValueError("Global module requires only explicitly selected shared slots")
+    allowed_slots=LEGACY_SLOTS if p["version"]==2 else STYLE_NAMES
+    allowed_selectors=LEGACY_RARITIES if p["version"]==2 else (*ORIGINAL_RARITIES, "all")
     presets=p["presets"]
-    if p["version"] == MODULE_VERSION and (not 1<=len(presets)<=512 or not 1<=len(p["assignments"])+len(p["global"])<=4096):
+    if p["version"] >= 2 and (not 1<=len(presets)<=512 or not 1<=len(p["assignments"])+len(p["global"])<=4096):
         raise ValueError("Native module exceeds preset or assignment limits")
     for key,v in presets.items():
         require_id(key)
-        if p["version"] == MODULE_VERSION:
+        if p["version"] >= 2:
             if not isinstance(v.get("name"),str) or not v["name"].strip() or len(v["name"])>160 or any(ord(c)<32 for c in v["name"]):
                 raise ValueError("Invalid preset name")
             if len(v.get("floats",{}))>512 or len(v.get("materialColors",{}))>512:
                 raise ValueError("Too many material properties")
-        if v["native"] not in STYLE_NAMES: raise ValueError("Unknown native style")
+        if v["native"] not in allowed_slots: raise ValueError("Unknown native style")
         if v.get("pattern","none") not in PATTERNS: raise ValueError("Unknown pattern")
         colors=v.get("colors",["#ffffff"])
         if not 1<=len(colors)<=16: raise ValueError("Expected 1-16 colors")
@@ -108,10 +120,10 @@ def validate_profile(p):
         if a.get("bundle") and not re.fullmatch(r"[0-9a-fA-F]{8}",a["bundle"]): raise ValueError("Expected exact eight-hex bundle code")
         if a.get("overframeBundle") and not re.fullmatch(r"[0-9a-fA-F]{8}",a["overframeBundle"]): raise ValueError("Expected exact eight-hex Overframe bundle code")
         if a.get("mode","static") not in ("static","native"): raise ValueError("Unknown assignment mode")
-        if "originalRarity" in a and a["originalRarity"] not in ORIGINAL_RARITIES:
+        if "originalRarity" in a and a["originalRarity"] not in allowed_selectors:
             raise ValueError("Unknown original rarity")
-        if p["version"] == MODULE_VERSION:
-            if a.get("mode") != "native" or a.get("originalRarity") not in ORIGINAL_RARITIES:
+        if p["version"] >= 2:
+            if a.get("mode") != "native" or a.get("originalRarity") not in allowed_selectors:
                 raise ValueError("Native module requires an explicit original rarity")
             if not re.fullmatch(r"[1-9][0-9]{0,9}",a["cardId"]):
                 raise ValueError("Expected the numeric catalog art ID")
@@ -124,7 +136,7 @@ def validate_profile(p):
     if p.get("scope")=="global" and len({a["slot"] for a in p["global"]})!=len(p["global"]):
         raise ValueError("Duplicate global slot")
     for a in p["global"]:
-        if a["slot"] not in STYLE_NAMES or a["preset"] not in presets:
+        if a["slot"] not in allowed_slots or a["preset"] not in presets:
             raise ValueError("Unknown global slot or preset")
     return p
 
@@ -161,20 +173,43 @@ def one(env, type_name, name, asset=None):
     return found[0][0]
 
 def native_slots(env):
+    # Index named materials once, irrespective of number of selected slots.
+    names={name:[] for aliases in STYLE_NAMES.values() for name in aliases}
+    for obj,name in objects(env,"Material",asset="resources.assets"):
+        if name in names: names[name].append(obj)
     found={}
-    for slot,names in STYLE_NAMES.items():
-        hits=[o for n in names for o,_ in objects(env,"Material",n,"resources.assets")]
+    for slot,aliases in STYLE_NAMES.items():
+        hits=[obj for alias in aliases for obj in names[alias]]
         if len(hits)==1: found[slot]=hits[0]
     return found
 
 def inventory(path):
     env,_=bundle(path)
     slots=native_slots(env)
-    return {"native":{slot:{"name":o.read_typetree()["m_Name"],
-                "floats":dict(o.read_typetree()["m_SavedProperties"]["m_Floats"]),
-                "materialColors":{k:[v[c] for c in ("r","g","b","a")] for k,v in o.read_typetree()["m_SavedProperties"]["m_Colors"]}}
-                for slot,o in slots.items()},
+    native={}
+    unresolved={}
+    for slot,o in slots.items():
+        try:
+            tree=o.read_typetree()
+            props=tree["m_SavedProperties"]
+            native[slot]={"name":tree["m_Name"], "floats":dict(props["m_Floats"]),
+                          "materialColors":{k:[v[c] for c in ("r","g","b","a")] for k,v in props["m_Colors"]},
+                          "textureProperties":[k for k,_ in props.get("m_TexEnvs",[])]}
+        except Exception as exc:
+            unresolved[slot]=type(exc).__name__
+    return {"native":native, "unavailable":[s for s in STYLE_NAMES if s not in native],
+            "unreadable":unresolved,
             "textures":[{"name":n,"asset":asset_name(o)} for o,n in objects(env,"Texture2D")]}
+
+
+def native_library(data):
+    """Editable native bases, made from local material properties only (no Unity assets)."""
+    if not data["native"]: raise ValueError("No readable, unambiguous native finish materials")
+    p={"format":"VCVH.RarityProfile","version":VERSION,"presets":{},"assignments":[],"global":[]}
+    for slot,v in data["native"].items():
+        p["presets"]["source-"+slot]={"name":v["name"],"native":slot,
+                                     "floats":v["floats"],"materialColors":v["materialColors"]}
+    return validate_profile(p)
 
 def color_map(n, colors):
     palette=[ImageColor.getrgb(x)[:3] for x in colors]

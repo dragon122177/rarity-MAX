@@ -78,7 +78,7 @@ class Modules(unittest.TestCase):
         p["assignments"]=[{"cardId":"1","bundle":"abcd1234","mode":"native","preset":"ghost","originalRarity":"normal","source":"private/path"},
                           {"cardId":"1","bundle":"abcd1234","mode":"native","preset":"diamond","originalRarity":"royal"}]
         x=core.export_card_mod(p,"Two finishes")
-        self.assertEqual(x["version"],2)
+        self.assertEqual(x["version"],3)
         self.assertEqual([a["originalRarity"] for a in x["assignments"]],["normal","royal"])
         self.assertNotIn("source",x["assignments"][0])
         self.assertFalse(x["global"])

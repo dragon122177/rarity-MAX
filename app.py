@@ -25,7 +25,7 @@ class Studio(tk.Tk):
         style.configure("TButton",background="#293c53",padding=7)
         style.map("TButton",background=[("active","#37637c")])
         style.configure("TNotebook.Tab",padding=(16,9))
-        self.p=core.initial_profile(); self.current=None; self.original=None; self.profile_path=None; self.unity_source=None; self.source_slots=[]; self.mappings={}; self.catalog=None; self.search_job=None
+        self.p=core.initial_profile(); self.current=None; self.original=None; self.profile_path=None; self.unity_source=None; self.source_slots=[]; self.source_properties={}; self.mappings={}; self.catalog=None; self.search_job=None
         top=ttk.Frame(self,padding=12); top.pack(fill="x")
         ttk.Label(top,text="RARITY MAX",font=("Segoe UI",23,"bold")).pack(side="left")
         for label,fn in [("New",self.new_profile),("Open profile",self.open_profile),("Save profile",self.save_profile),("Read native source",self.read_source),("Stage patch plan",self.stage)]:
@@ -80,6 +80,9 @@ class Studio(tk.Tk):
         ttk.Label(mid,text="Shader floats / RGBA / textureProperty · JSON").pack(anchor="w",pady=(8,2))
         self.props=tk.Text(mid,height=12,bg="#202d3c",fg="#e4f1fa",insertbackground="white",font=("Consolas",10))
         self.props.pack(fill="both",expand=True)
+        self.textures=tk.StringVar(value="")
+        ttk.Label(mid,textvariable=self.textures,wraplength=470).pack(anchor="w",pady=(3,0))
+        self.native.trace_add("write",lambda *_:self.show_texture_properties())
         ttk.Button(mid,text="Save changes to preset",command=lambda:self.safe(self.commit_preset)).pack(fill="x",pady=7)
         for v in (self.kind,self.colors,self.name): v.trace_add("write",lambda *_:self.update_preview())
     def make_assignments(self):
@@ -104,7 +107,7 @@ class Studio(tk.Tk):
         self.assign_combo.pack(side="left",padx=4)
         ttk.Combobox(row,textvariable=self.mode,values=["static","native"],state="readonly",width=9).pack(side="left")
         ttk.Label(row,text="Replace").pack(side="left",padx=(8,2))
-        ttk.Combobox(row,textvariable=self.original_rarity,values=core.ORIGINAL_RARITIES,state="readonly",width=12).pack(side="left")
+        ttk.Combobox(row,textvariable=self.original_rarity,values=core.ORIGINAL_RARITIES,state="readonly",width=15).pack(side="left")
         ttk.Button(row,text="Assign selected cards",command=lambda:self.safe(self.add_assignment)).pack(side="right",padx=5)
         ttk.Label(self.assignment,text="Selected deck / mod assignments").pack(anchor="w")
         self.cardtree=ttk.Treeview(self.assignment,columns=("name","card","bundle","mod","preset","mode","original"),show="headings",height=9)
@@ -191,6 +194,9 @@ class Studio(tk.Tk):
     def select_preset(self,_):
         sel=self.items.curselection()
         if sel:self.current=list(self.p["presets"])[sel[0]];self.show_preset()
+    def show_texture_properties(self):
+        names=self.source_properties.get(self.native.get(),[])
+        self.textures.set("Native texture properties: "+", ".join(names) if names else "")
     def show_preset(self):
         p=self.p["presets"][self.current]
         self.name.set(p["name"]);self.native.set(p["native"]);self.kind.set(p.get("pattern","none"))
@@ -316,7 +322,7 @@ class Studio(tk.Tk):
         if self.p.get("scope")=="cards":self.error(ValueError("A card-only mod cannot edit shared styles"));return
         if "native-royal" not in self.p["presets"]:self.error(ValueError("Native Royal preset not in this profile"));return
         if messagebox.askyesno("All Royal","Set all shared native style slots to Royal? This is a global effect."):
-            self.p["global"]=[{"slot":s,"preset":"native-royal"} for s in (self.source_slots or ["normal","glossy","royal"])];self.refresh()
+            self.p["global"]=[{"slot":s,"preset":"native-royal"} for s in (self.source_slots or ["normal","glossy","royal","manga-glossy","manga-royal"])];self.refresh()
     def new_profile(self):
         if messagebox.askyesno("New profile","Start a new assignment project? Save your current one first if needed."):
             self.p=core.initial_profile();self.current=None;self.profile_path=None;self.mappings={};self.refresh()
@@ -340,11 +346,18 @@ class Studio(tk.Tk):
             if not reference:self.unity_source=path;self.source_slots=list(data["native"])
             import hashlib
             namespace=hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest()[:8] if reference else "source"
-            for slot,v in data["native"].items():
-                key=namespace+"-"+slot
-                self.p["presets"][key]={"name":v["name"]+(" (reference)" if reference else " (source)"), "native":slot,"floats":v["floats"],"materialColors":v["materialColors"]}
+            if not data["native"]:
+                self.error(ValueError("No readable, unambiguous native finish materials"));return
+            library=core.native_library(data)
+            if not reference:self.source_properties={slot:v["textureProperties"] for slot,v in data["native"].items()}
+            for preset in library["presets"].values():
+                key=namespace+"-"+preset["native"]
+                preset["name"]+=(" (reference)" if reference else " (source)")
+                self.p["presets"][key]=preset
+            self.show_texture_properties()
             self.refresh()
-            self.status.set("Source slots identified: "+(", ".join(data["native"]) or "none; missing or ambiguous"))
+            self.status.set("Source finishes: "+(", ".join(data["native"]) or "none")+
+                            " | Unavailable: "+(", ".join(data["unavailable"]) or "none"))
         self.worker(lambda:core.inventory(path),done)
     def stage(self):
         plan=filedialog.askopenfilename(title="Select trusted manager plan JSON",filetypes=[("JSON","*.json")])
@@ -360,6 +373,7 @@ def main():
     subs=parser.add_subparsers(dest="cmd",required=True)
     p=subs.add_parser("native-evidence");p.add_argument("sources",nargs="+");p.add_argument("--output",required=True)
     p=subs.add_parser("inspect");p.add_argument("source");p.add_argument("--output",required=True)
+    p=subs.add_parser("extract-native");p.add_argument("source");p.add_argument("--output",required=True)
     p=subs.add_parser("compose");p.add_argument("--plan",required=True);p.add_argument("--output",required=True)
     p=subs.add_parser("new-profile");p.add_argument("--output",required=True)
     p=subs.add_parser("compose-cards");p.add_argument("--request",required=True);p.add_argument("--output",required=True)
@@ -371,6 +385,7 @@ def main():
     try:
         if a.cmd=="native-evidence":core.write_json(a.output,native_evidence.inspect_sources(a.sources))
         elif a.cmd=="inspect":core.write_json(a.output,core.inventory(a.source))
+        elif a.cmd=="extract-native":core.write_json(a.output,core.native_library(core.inventory(a.source)))
         elif a.cmd=="compose": print(json.dumps(core.compose(core.read_json(a.plan), a.output),ensure_ascii=False))
         elif a.cmd=="compose-cards":
             request=core.read_json(a.request)
