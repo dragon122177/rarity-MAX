@@ -12,13 +12,16 @@ from pathlib import Path
 from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageOps
 
 VERSION = 1
-STYLE_NAMES = {"normal": ("NormalStyle",), "glossy": ("ShineStyle",), "royal": ("RoyalStyle", "SecretStyle")}
+STYLE_NAMES = {"normal": ("NormalStyle",), "glossy": ("ShineStyle",), "royal": ("RoyalStyle", "SecretStyle"), "millennium": ("MilleniumStyle", "MillenniumStyle")}
 GHOST = {"_HighlightAmp": 2, "_HighlightRotation": -45, "_HoloBrightness": 1,
          "_IllustBrightness": 0, "_IllustContrast": -2, "_IllustHoloPower": 3}
 PRESETS = {
     "native-normal": {"name":"Normal (native)", "native":"normal"},
     "native-glossy": {"name":"Glossy (native)", "native":"glossy"},
     "native-royal": {"name":"Royal (native)", "native":"royal"},
+    "millennium-visual": {"name":"Millennium-inspired (static)", "native":"millennium", "pattern":"diamond",
+                          "colors":["#a88327","#f7dc85","#fff9d3"], "strength":0.42},
+    "native-millennium": {"name":"Millennium (native)", "native":"millennium"},
     "royal-visual": {"name":"Royal-inspired (static)", "native":"royal", "pattern":"rainbow",
                      "colors":["#ffe792","#b3e9ed","#dcb6ff","#ffffff"], "strength":0.38},
     "ghost": {"name":"Ghost", "native":"glossy", "floats":GHOST,
@@ -87,8 +90,13 @@ def validate_profile(p):
         if v.get("image"): embedded_image(v["image"])
     for a in p["assignments"]:
         require_id(a["cardId"])
+        if a.get("bundle") and not re.fullmatch(r"[0-9a-fA-F]{8}",a["bundle"]): raise ValueError("Expected exact eight-hex bundle code")
+        if a.get("overframeBundle") and not re.fullmatch(r"[0-9a-fA-F]{8}",a["overframeBundle"]): raise ValueError("Expected exact eight-hex Overframe bundle code")
+        if a.get("mode","static") not in ("static","native"): raise ValueError("Unknown assignment mode")
+        if p.get("scope")=="cards" and not a.get("bundle"): raise ValueError("Exported card mods require verified catalog bundle identity")
         if a.get("modId"): require_id(a["modId"])
         if a["preset"] not in presets: raise ValueError("Unknown preset")
+    if p.get("scope")=="cards" and p["global"]: raise ValueError("Card-only mod cannot edit global materials")
     for a in p["global"]:
         if a["slot"] not in STYLE_NAMES or a["preset"] not in presets:
             raise ValueError("Unknown global slot or preset")
@@ -243,24 +251,80 @@ def apply_global(env, edits):
         t=o.read(); texture_update(o,pattern((t.m_Width,t.m_Height),p))
     return [(asset_name(o),o.path_id,"Material") for o,_ in pending]+[(asset_name(o),o.path_id,"Texture2D") for o,_ in textures.values()]
 
-def resolve(profiles, active_mods):
+def export_card_mod(profile, name, indices=None):
+    """Return a standalone data-only module containing exactly the chosen cards and recipes."""
+    validate_profile(profile)
+    if not isinstance(name,str) or not name.strip() or len(name)>160: raise ValueError("Enter a mod name (1-160 characters)")
+    selected=profile["assignments"] if indices is None else [profile["assignments"][i] for i in indices]
+    if not selected: raise ValueError("Select at least one card")
+    for a in selected:
+        preset=profile["presets"][a["preset"]]
+        if a.get("mode","static")=="static" and preset.get("pattern","none")=="none" and not preset.get("image"):
+            raise ValueError("Static recipe has no pattern: "+a["cardId"])
+    out={"format":"VCVH.RarityProfile","version":VERSION,"scope":"cards","name":name.strip(),
+         "assignments":copy.deepcopy(selected),"global":[],
+         "presets":{a["preset"]:copy.deepcopy(profile["presets"][a["preset"]]) for a in selected}}
+    return validate_profile(out)
+
+def resolve_assignments(profiles, active_mods):
     cards={}; global_edits={}
     for profile in profiles:
         validate_profile(profile)
         for a in profile["assignments"]:
             if a.get("modId") and a["modId"] not in active_mods: continue
-            cards[a["cardId"]]=profile["presets"][a["preset"]]
+            cards[a["cardId"]]=(a,profile["presets"][a["preset"]])
         for a in profile["global"]:
             global_edits[a["slot"]]=profile["presets"][a["preset"]]
     return cards,global_edits
+
+def resolve(profiles,active_mods):
+    cards,globals_=resolve_assignments(profiles,active_mods)
+    return {cid:p for cid,(_,p) in cards.items()},globals_
+
+def manager_plan(profiles, active_mods, winners):
+    """Build a staging plan from manager-provided current winning artwork mappings.
+    Profiles never supply source paths or dictate which region/overframe wins.
+    """
+    revisions=[hash_file(p) for p in profiles]
+    pp=[read_json(p) for p in profiles]
+    if [hash_file(p) for p in profiles]!=revisions: raise ValueError("A profile changed during resolution")
+    selections,global_edits=resolve_assignments(pp,set(active_mods))
+    if global_edits: raise ValueError("Card module staging does not accept global edits")
+    by_id={}
+    for w in winners:
+        cid=require_id(w["cardId"])
+        if cid in by_id: raise ValueError("Duplicate manager winner: "+cid)
+        by_id[cid]=w
+    mapped=[]
+    for cid,(a,p) in selections.items():
+        if a.get("mode","static")=="native":
+            raise ValueError("Native per-card shader binding is not established for "+cid+"; no global edit performed")
+        if not p.get("image") and p.get("pattern","none")=="none":
+            raise ValueError("Static assignment requires a custom pattern: "+cid)
+        if cid not in by_id: raise ValueError("Missing current manager winner for "+cid)
+        w=by_id[cid]
+        code=w["bundle"].lower()
+        if not re.fullmatch(r"[0-9a-f]{8}",code): raise ValueError("Invalid manager bundle coordinate")
+        if a.get("bundle") and code not in (a["bundle"].lower(),a.get("overframeBundle","").lower()):
+            # Changed game coordinate/region must be verified against the updated catalog by the manager.
+            if w.get("verifiedCurrentIdentity") is not True:
+                raise ValueError("Current bundle does not match catalog hint: "+cid)
+        mapped.append({"cardId":cid,"source":w["source"],"output":code,"texture":w["texture"],**({"asset":w["asset"]} if w.get("asset") else {})})
+    return {"version":VERSION,"profiles":profiles,"profileSha256":revisions,"activeMods":active_mods,"cards":mapped}
 
 def compose(plan, destination):
     """Plan is trusted manager input; imported profiles contain no filesystem paths."""
     if plan.get("version")!=VERSION: raise ValueError("Unsupported plan version")
     dest=Path(destination).resolve()
     if dest.exists(): raise ValueError("Output directory must not exist")
+    revisions=plan.get("profileSha256")
+    if revisions is not None and [hash_file(p) for p in plan["profiles"]]!=revisions: raise ValueError("A selected mod changed after resolution")
     profiles=[read_json(p) for p in plan["profiles"]]
-    cards,globals_=resolve(profiles,set(plan.get("activeMods",[])))
+    if revisions is not None and [hash_file(p) for p in plan["profiles"]]!=revisions: raise ValueError("A selected mod changed during loading")
+    selections,globals_=resolve_assignments(profiles,set(plan.get("activeMods",[])))
+    cards={cid:p for cid,(a,p) in selections.items()}
+    native=[cid for cid,(a,p) in selections.items() if a.get("mode","static")=="native"]
+    if native: raise ValueError("Native per-card shader binding is not established: "+", ".join(native)+"; no global edit performed")
     jobs={}; unmatched=set(cards)
     def add(source,output,kind,value):
         source=Path(source).resolve()

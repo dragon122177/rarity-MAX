@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from PIL import Image, ImageTk
 import core
+import catalog
 
 class Studio(tk.Tk):
     def __init__(self):
@@ -23,10 +24,10 @@ class Studio(tk.Tk):
         style.configure("TButton",background="#293c53",padding=7)
         style.map("TButton",background=[("active","#37637c")])
         style.configure("TNotebook.Tab",padding=(16,9))
-        self.p=core.initial_profile(); self.current=None; self.original=None; self.profile_path=None; self.unity_source=None; self.mappings={}
+        self.p=core.initial_profile(); self.current=None; self.original=None; self.profile_path=None; self.unity_source=None; self.source_slots=[]; self.mappings={}; self.catalog=None; self.search_job=None
         top=ttk.Frame(self,padding=12); top.pack(fill="x")
         ttk.Label(top,text="RARITY MAX",font=("Segoe UI",23,"bold")).pack(side="left")
-        for label,fn in [("Open profile",self.open_profile),("Save profile",self.save_profile),("Read native source",self.read_source),("Stage patch plan",self.stage)]:
+        for label,fn in [("New",self.new_profile),("Open profile",self.open_profile),("Save profile",self.save_profile),("Read native source",self.read_source),("Stage patch plan",self.stage)]:
             ttk.Button(top,text=label,command=fn).pack(side="right",padx=3)
         self.status=tk.StringVar(value="Ready • editing visual profiles only")
         ttk.Label(self,textvariable=self.status,padding=10).pack(side="bottom",fill="x")
@@ -58,6 +59,7 @@ class Studio(tk.Tk):
         self.items=tk.Listbox(left,width=27,height=20,bg="#202d3c",fg="#f0f5ff",selectbackground="#176775",borderwidth=0,exportselection=False)
         self.items.pack(fill="both",expand=True,pady=8);self.items.bind("<<ListboxSelect>>",self.select_preset)
         ttk.Button(left,text="Duplicate / new",command=self.new_preset).pack(fill="x")
+        ttk.Button(left,text="Import Unity finish reference",command=lambda:self.read_source(reference=True)).pack(fill="x",pady=5)
         right=ttk.Frame(self.editor);right.pack(side="right",fill="y",padx=(12,0))
         ttk.Label(right,text="Static finish preview").pack(anchor="w")
         self.preview=ttk.Label(right,text="Load your artwork or card canvas",anchor="center",width=32)
@@ -80,22 +82,75 @@ class Studio(tk.Tk):
         ttk.Button(mid,text="Save changes to preset",command=lambda:self.safe(self.commit_preset)).pack(fill="x",pady=7)
         for v in (self.kind,self.colors,self.name): v.trace_add("write",lambda *_:self.update_preview())
     def make_assignments(self):
-        ttk.Label(self.assignment,text="Assign one finish to a verified card/art ID. Optional mod ID activates it only when that mod is selected.").pack(anchor="w",pady=5)
-        self.card=tk.StringVar(); self.mod=tk.StringVar(); self.finish=tk.StringVar()
-        row=ttk.Frame(self.assignment);row.pack(fill="x")
-        for label,var in [("Card / art ID",self.card),("Mod ID (optional)",self.mod)]:
-            box=ttk.Frame(row);box.pack(side="left",fill="x",expand=True,padx=3)
-            ttk.Label(box,text=label).pack(anchor="w");ttk.Entry(box,textvariable=var).pack(fill="x")
-        self.assign_combo=ttk.Combobox(row,textvariable=self.finish,state="readonly");self.assign_combo.pack(side="left",padx=5)
-        ttk.Button(row,text="Assign / replace",command=lambda:self.safe(self.add_assignment)).pack(side="left")
-        self.cardtree=ttk.Treeview(self.assignment,columns=("card","mod","preset"),show="headings")
-        for k in ("card","mod","preset"):self.cardtree.heading(k,text=k.title())
-        self.cardtree.pack(fill="both",expand=True,pady=10)
+        ttk.Label(self.assignment,text="Card catalog · select any card, standard or Overframe. No installed artwork mod required.").pack(anchor="w",pady=4)
+        picker=ttk.Frame(self.assignment);picker.pack(fill="x",pady=4)
+        ttk.Button(picker,text="Open Studio catalog",command=self.open_catalog).pack(side="left")
+        self.query=tk.StringVar();ttk.Entry(picker,textvariable=self.query,width=28).pack(side="left",padx=6,fill="x",expand=True)
+        self.desc=tk.BooleanVar();self.fav=tk.BooleanVar();self.of=tk.BooleanVar()
+        for name,var in [("Description",self.desc),("Favorites",self.fav),("Overframes only",self.of)]:
+            ttk.Checkbutton(picker,text=name,variable=var,command=self.schedule_search).pack(side="left",padx=3)
+        self.query.trace_add("write",lambda *_:self.schedule_search())
+        ttk.Label(self.assignment,text="Search by name, card/art ID, 3–8 hex bundle characters or pasted bundle path").pack(anchor="w")
+        self.results=ttk.Treeview(self.assignment,columns=("name","id","bundle","type"),show="headings",height=9,selectmode="extended")
+        for k,label,w in [("name","Card",460),("id","ID",90),("bundle","Bundle",110),("type","Status",120)]:
+            self.results.heading(k,text=label);self.results.column(k,width=w,minwidth=60)
+        self.results.pack(fill="both",expand=True,pady=5)
+        self.result_rows={}
+        row=ttk.Frame(self.assignment);row.pack(fill="x",pady=5)
+        self.mod=tk.StringVar();self.finish=tk.StringVar();self.mode=tk.StringVar(value="static")
+        ttk.Label(row,text="Finish").pack(side="left")
+        self.assign_combo=ttk.Combobox(row,textvariable=self.finish,state="readonly",width=21)
+        self.assign_combo.pack(side="left",padx=4)
+        ttk.Combobox(row,textvariable=self.mode,values=["static","native"],state="readonly",width=9).pack(side="left")
+        ttk.Label(row,text="Optional mod ID").pack(side="left",padx=(8,2))
+        ttk.Entry(row,textvariable=self.mod,width=18).pack(side="left",fill="x",expand=True)
+        ttk.Button(row,text="Assign selected cards",command=lambda:self.safe(self.add_assignment)).pack(side="right",padx=5)
+        ttk.Label(self.assignment,text="Selected deck / mod assignments").pack(anchor="w")
+        self.cardtree=ttk.Treeview(self.assignment,columns=("name","card","bundle","mod","preset","mode"),show="headings",height=9)
+        for k,label,w in [("name","Card",240),("card","ID",65),("bundle","Bundle",100),("mod","Linked mod",115),("preset","Rarity",170),("mode","Route",85)]:
+            self.cardtree.heading(k,text=label);self.cardtree.column(k,width=w,minwidth=55)
+        self.cardtree.pack(fill="both",expand=True,pady=5)
         actions=ttk.Frame(self.assignment);actions.pack(fill="x")
         ttk.Button(actions,text="Remove selected",command=self.remove_assignment).pack(side="left")
-        ttk.Button(actions,text="Map selected card bundle",command=self.map_card).pack(side="left",padx=5)
-        ttk.Button(actions,text="Export local staging plan",command=self.export_plan).pack(side="left")
-        ttk.Label(self.assignment,text="Individual v1 route: static artwork foil, not a native per-card shader. Native-only presets require a future verified binding.",wraplength=880).pack(anchor="w",pady=7)
+        ttk.Button(actions,text="Map local bundle",command=self.map_card).pack(side="left",padx=5)
+        ttk.Button(actions,text="Export local plan",command=self.export_plan).pack(side="left")
+        ttk.Button(actions,text="Export rarity mod",command=lambda:self.safe(self.export_rarity)).pack(side="right")
+        ttk.Label(self.assignment,text="Static: individual texture effect. Native: requested shader finish, not installable until a verified card-specific binding exists.",wraplength=880).pack(anchor="w",pady=4)
+    def open_catalog(self):
+        master=filedialog.askopenfilename(title="Artistic Studio database.db",filetypes=[("SQLite catalog","*.db"),("All files","*.*")])
+        if not master:return
+        user=Path(master).with_name("user.db")
+        if not user.is_file():
+            user=None
+            if messagebox.askyesno("Optional user state","Load an existing Studio user.db for favorites, modded names and Overframe filters?"):
+                user=filedialog.askopenfilename(title="Artistic Studio user.db",filetypes=[("SQLite database","*.db")]) or None
+        self.status.set("Opening read-only card catalog…")
+        def done(c):
+            self.catalog=c;self.search_catalog();self.status.set(f"Studio catalog loaded: {len(c.cards)} cards (read-only)")
+        self.worker(lambda:catalog.Catalog(master,user),done)
+    def schedule_search(self):
+        if self.search_job is not None:self.after_cancel(self.search_job)
+        self.search_job=self.after(250,self.search_catalog)
+    def search_catalog(self):
+        self.search_job=None
+        if self.catalog is None:return
+        self.results.delete(*self.results.get_children());self.result_rows={}
+        cards=self.catalog.search(self.query.get(),self.desc.get(),self.fav.get(),self.of.get())
+        for i,c in enumerate(cards):
+            key=str(i);self.result_rows[key]=c
+            self.results.insert("","end",iid=key,values=(c.modded_name or c.name,c.card_id,c.bundle,"Overframe" if c.overframe else "Card"))
+    def export_rarity(self):
+        indices=[int(i) for i in self.cardtree.selection()] or None
+        if indices is None and not messagebox.askyesno("Export deck","No rows highlighted. Export all assigned cards?"):return
+        self.commit_preset()
+        name=simpledialog.askstring("Export rarity mod","Deck / mod name")
+        if not name:return
+        pkg=core.export_card_mod(self.p,name,indices)
+        pending=[a for a in pkg["assignments"] if a.get("mode","static")=="native"]
+        if pending and not messagebox.askyesno("Native intents",f"{len(pending)} native requests cannot be patched per-card yet. Export these intents without global fallback?"):
+            return
+        path=filedialog.asksaveasfilename(defaultextension=".vcvhrare",filetypes=[("VCVH Rarity Mod","*.vcvhrare")])
+        if path:core.write_json(path,pkg);self.status.set(f"Exported {len(pkg['assignments'])} selected-card recipes (no shared Unity changes)")
     def make_global(self):
         ttk.Label(self.globaltab,text="Change shared native style slots. This affects every card using that slot.").pack(anchor="w",pady=5)
         self.slot=tk.StringVar(value="normal");self.global_finish=tk.StringVar()
@@ -118,9 +173,9 @@ class Studio(tk.Tk):
             self.items.selection_set(keys.index(self.current));self.show_preset()
             if self.finish.get() not in keys:self.finish.set(keys[0])
             if self.global_finish.get() not in keys:self.global_finish.set(keys[0])
-        for tree,rows,fields in [(self.cardtree,self.p["assignments"],("cardId","modId","preset")),(self.globaltree,self.p["global"],("slot","preset"))]:
+        for tree,rows,fields in [(self.cardtree,self.p["assignments"],("displayName","cardId","bundle","modId","preset","mode")),(self.globaltree,self.p["global"],("slot","preset"))]:
             tree.delete(*tree.get_children())
-            for i,r in enumerate(rows):tree.insert("","end",iid=str(i),values=[r.get(k,"") for k in fields])
+            for i,r in enumerate(rows):tree.insert("","end",iid=str(i),values=[r.get(k,"static" if k=="mode" else r.get("cardId","") if k=="displayName" else "") for k in fields])
     def select_preset(self,_):
         sel=self.items.curselection()
         if sel:self.current=list(self.p["presets"])[sel[0]];self.show_preset()
@@ -180,10 +235,22 @@ class Studio(tk.Tk):
         p=filedialog.asksaveasfilename(defaultextension=".png",filetypes=[("PNG","*.png")])
         if p:self.safe(lambda:core.bake(self.original,self.draft()).save(p))
     def add_assignment(self):
-        c=core.require_id(self.card.get().strip());m=self.mod.get().strip()
+        cards=[self.result_rows[i] for i in self.results.selection()]
+        if not cards:raise ValueError("Select one or more cards from the catalog")
+        m=self.mod.get().strip()
         if m:core.require_id(m)
-        self.p["assignments"]=[a for a in self.p["assignments"] if (a["cardId"],a.get("modId",""))!=(c,m)]
-        self.p["assignments"].append({"cardId":c,"modId":m,"preset":self.finish.get()});self.refresh()
+        mode=self.mode.get();preset=self.p["presets"][self.finish.get()]
+        if mode=="static" and preset.get("pattern","none")=="none" and not preset.get("image"):
+            raise ValueError("Choose a static pattern preset, or select native intent")
+        if any(not c.bundle for c in cards):
+            raise ValueError("A selected card does not have a verified catalog bundle code")
+        for c in cards:
+            a={"cardId":c.card_id,"displayName":c.name,"bundle":c.bundle,"preset":self.finish.get(),"mode":mode,"modId":m}
+            if c.art_id.isdecimal():a["artId"]=c.art_id
+            if c.overframe_bundle:a["overframeBundle"]=c.overframe_bundle
+            self.p["assignments"]=[x for x in self.p["assignments"] if (x["cardId"],x.get("modId",""))!=(c.card_id,m)]
+            self.p["assignments"].append(a)
+        self.refresh();self.status.set(f"Assigned {len(cards)} cards")
     def remove_assignment(self):
         keep=set(self.cardtree.selection());self.p["assignments"]=[a for i,a in enumerate(self.p["assignments"]) if str(i) not in keep];self.refresh()
     def map_card(self):
@@ -223,12 +290,18 @@ class Studio(tk.Tk):
         if self.unity_source:plan["unity"]={"source":str(Path(self.unity_source).resolve()),"output":"data.unity3d"}
         self.safe(lambda:(core.write_json(path,plan),self.status.set("Local plan saved (uses saved profile revision)")))
     def add_global(self):
+        if self.p.get("scope")=="cards":raise ValueError("A card-only mod cannot edit shared styles")
         s=self.slot.get();self.p["global"]=[a for a in self.p["global"] if a["slot"]!=s]+[{"slot":s,"preset":self.global_finish.get()}];self.refresh()
     def remove_global(self):
         keep=set(self.globaltree.selection());self.p["global"]=[a for i,a in enumerate(self.p["global"]) if str(i) not in keep];self.refresh()
     def all_royal(self):
+        if self.p.get("scope")=="cards":self.error(ValueError("A card-only mod cannot edit shared styles"));return
+        if "native-royal" not in self.p["presets"]:self.error(ValueError("Native Royal preset not in this profile"));return
         if messagebox.askyesno("All Royal","Set all shared native style slots to Royal? This is a global effect."):
-            self.p["global"]=[{"slot":s,"preset":"native-royal"} for s in core.STYLE_NAMES];self.refresh()
+            self.p["global"]=[{"slot":s,"preset":"native-royal"} for s in (self.source_slots or ["normal","glossy","royal"])];self.refresh()
+    def new_profile(self):
+        if messagebox.askyesno("New profile","Start a new assignment project? Save your current one first if needed."):
+            self.p=core.initial_profile();self.current=None;self.profile_path=None;self.mappings={};self.refresh()
     def open_profile(self):
         path=filedialog.askopenfilename(filetypes=[("Rarity profile","*.vcvhrare *.json")])
         if path:
@@ -241,15 +314,17 @@ class Studio(tk.Tk):
             def save():
                 self.commit_preset();core.write_json(path,self.p);self.profile_path=path;self.status.set("Profile saved: "+Path(path).name)
             self.safe(save)
-    def read_source(self):
-        path=filedialog.askopenfilename(title="Select current CLEAN data.unity3d")
+    def read_source(self,reference=False):
+        path=filedialog.askopenfilename(title="Select extracted reference Unity bundle" if reference else "Select current CLEAN data.unity3d")
         if not path:return
         self.status.set("Reading native materials…")
         def done(data):
-            self.unity_source=path
+            if not reference:self.unity_source=path;self.source_slots=list(data["native"])
+            import hashlib
+            namespace=hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest()[:8] if reference else "source"
             for slot,v in data["native"].items():
-                key="source-"+slot
-                self.p["presets"][key]={"name":v["name"]+" (source)", "native":slot,"floats":v["floats"],"materialColors":v["materialColors"]}
+                key=namespace+"-"+slot
+                self.p["presets"][key]={"name":v["name"]+(" (reference)" if reference else " (source)"), "native":slot,"floats":v["floats"],"materialColors":v["materialColors"]}
             self.refresh()
             self.status.set("Source slots identified: "+(", ".join(data["native"]) or "none; missing or ambiguous"))
         self.worker(lambda:core.inventory(path),done)
@@ -268,10 +343,22 @@ def main():
     p=subs.add_parser("inspect");p.add_argument("source");p.add_argument("--output",required=True)
     p=subs.add_parser("compose");p.add_argument("--plan",required=True);p.add_argument("--output",required=True)
     p=subs.add_parser("new-profile");p.add_argument("--output",required=True)
+    p=subs.add_parser("compose-cards");p.add_argument("--request",required=True);p.add_argument("--output",required=True)
+    p=subs.add_parser("catalog-search");p.add_argument("--database",required=True);p.add_argument("--user-db");p.add_argument("--query",default="");p.add_argument("--output",required=True)
+    p=subs.add_parser("export-mod");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
     a=parser.parse_args()
     try:
         if a.cmd=="inspect":core.write_json(a.output,core.inventory(a.source))
         elif a.cmd=="compose": print(json.dumps(core.compose(core.read_json(a.plan), a.output),ensure_ascii=False))
+        elif a.cmd=="compose-cards":
+            request=core.read_json(a.request)
+            if request.get("version")!=core.VERSION:raise ValueError("Unsupported manager request")
+            plan=core.manager_plan(request["profiles"],request.get("activeMods",[]),request["winners"])
+            print(json.dumps(core.compose(plan,a.output),ensure_ascii=False))
+        elif a.cmd=="catalog-search":
+            from dataclasses import asdict
+            core.write_json(a.output,[asdict(c) for c in catalog.Catalog(a.database,a.user_db).search(a.query)])
+        elif a.cmd=="export-mod":core.write_json(a.output,core.export_card_mod(core.read_json(a.profile),a.name))
         else:core.write_json(a.output,core.initial_profile())
     except Exception as e:
         print(f"Rarity MAX: {e}",file=sys.stderr);sys.exit(1)
