@@ -11,7 +11,9 @@ import tempfile
 from pathlib import Path
 from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageOps
 
-VERSION = 1
+VERSION = 1  # local staging plan / editable profile
+MODULE_VERSION = 2
+ORIGINAL_RARITIES = ("normal", "glossy", "royal", "millennium", "all")
 STYLE_NAMES = {"normal": ("NormalStyle",), "glossy": ("ShineStyle",), "royal": ("RoyalStyle", "SecretStyle"), "millennium": ("MilleniumStyle", "MillenniumStyle")}
 GHOST = {"_HighlightAmp": 2, "_HighlightRotation": -45, "_HoloBrightness": 1,
          "_IllustBrightness": 0, "_IllustContrast": -2, "_IllustHoloPower": 3}
@@ -33,7 +35,7 @@ PRESETS = {
     "platinum": {"name":"Platinum", "native":"glossy", "pattern":"lines",
                  "colors":["#767c8a","#ffffff","#b6c5d5"], "strength":0.38},
 }
-PATTERNS = ("none", "diamond", "rainbow", "lines", "stars")
+PATTERNS = ("none", "diamond", "rhombus", "rainbow", "lines", "stars")
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_PIXELS = 16_777_216
 
@@ -66,15 +68,25 @@ def embedded_image(data):
     raw=base64.b64decode(data,validate=True)
     if len(raw)>MAX_IMAGE: raise ValueError("Embedded image exceeds limit")
     with Image.open(io.BytesIO(raw)) as im:
+        if im.format not in ("PNG","JPEG","WEBP"): raise ValueError("Embedded foil must be PNG, JPEG or WebP")
         if im.width*im.height>MAX_PIXELS: raise ValueError("Embedded image exceeds pixel limit")
         return im.convert("RGBA")
 
 def validate_profile(p):
-    if p.get("format")!="VCVH.RarityProfile" or p.get("version")!=VERSION:
+    if p.get("format")!="VCVH.RarityProfile" or p.get("version") not in (VERSION, MODULE_VERSION):
         raise ValueError("Unsupported rarity profile")
+    if p["version"] == MODULE_VERSION and p.get("scope") != "cards":
+        raise ValueError("Version 2 is a card-only module")
     presets=p["presets"]
+    if p["version"] == MODULE_VERSION and (not 1<=len(presets)<=512 or not 1<=len(p["assignments"])<=4096):
+        raise ValueError("Native module exceeds preset or assignment limits")
     for key,v in presets.items():
         require_id(key)
+        if p["version"] == MODULE_VERSION:
+            if not isinstance(v.get("name"),str) or not v["name"].strip() or len(v["name"])>160 or any(ord(c)<32 for c in v["name"]):
+                raise ValueError("Invalid preset name")
+            if len(v.get("floats",{}))>512 or len(v.get("materialColors",{}))>512:
+                raise ValueError("Too many material properties")
         if v["native"] not in STYLE_NAMES: raise ValueError("Unknown native style")
         if v.get("pattern","none") not in PATTERNS: raise ValueError("Unknown pattern")
         colors=v.get("colors",["#ffffff"])
@@ -87,12 +99,22 @@ def validate_profile(p):
             require_id(k)
             if not isinstance(x,list) or len(x)!=4: raise ValueError("Material color is RGBA")
             for c in x: finite(c)
+        if "textureProperty" in v: require_id(v["textureProperty"])
         if v.get("image"): embedded_image(v["image"])
     for a in p["assignments"]:
         require_id(a["cardId"])
         if a.get("bundle") and not re.fullmatch(r"[0-9a-fA-F]{8}",a["bundle"]): raise ValueError("Expected exact eight-hex bundle code")
         if a.get("overframeBundle") and not re.fullmatch(r"[0-9a-fA-F]{8}",a["overframeBundle"]): raise ValueError("Expected exact eight-hex Overframe bundle code")
         if a.get("mode","static") not in ("static","native"): raise ValueError("Unknown assignment mode")
+        if "originalRarity" in a and a["originalRarity"] not in ORIGINAL_RARITIES:
+            raise ValueError("Unknown original rarity")
+        if p["version"] == MODULE_VERSION:
+            if a.get("mode") != "native" or a.get("originalRarity") not in ORIGINAL_RARITIES:
+                raise ValueError("Native module requires an explicit original rarity")
+            if not re.fullmatch(r"[1-9][0-9]{0,9}",a["cardId"]):
+                raise ValueError("Expected the numeric catalog art ID")
+            if a.get("modId"):
+                raise ValueError("Native modules must be independent of artwork mods")
         if p.get("scope")=="cards" and not a.get("bundle"): raise ValueError("Exported card mods require verified catalog bundle identity")
         if a.get("modId"): require_id(a["modId"])
         if a["preset"] not in presets: raise ValueError("Unknown preset")
@@ -175,11 +197,12 @@ def pattern(size, preset):
         for x in range(-h,w):
             color=lookup[int(((x+h)%max(w,1))/max(w,1)*255)]
             d.line((x,0,x+h,h),fill=(*color,255),width=2)
-    elif kind=="diamond":
+    elif kind in ("diamond","rhombus"):
         for y in range(-step,h+step,step):
             for x in range(-step,w+step,step):
                 xx=x+(step//2 if (y//step)%2 else 0)
-                pts=[(xx,y-step//2),(xx+step//2,y),(xx,y+step//2),(xx-step//2,y)]
+                half_w=step//3 if kind=="rhombus" else step//2
+                pts=[(xx,y-step//2),(xx+half_w,y),(xx,y+step//2),(xx-half_w,y)]
                 c=lookup[((x+y)*11)%256]
                 d.polygon(pts,fill=(*c,100),outline=(*lookup[255],190))
                 d.line((xx,y-step//2,xx,y+step//2),fill=(*lookup[0],150))
@@ -237,8 +260,10 @@ def apply_global(env, edits):
         update_properties(tree,p)
         pending.append((o,tree))
         if p.get("image") or p.get("pattern","none")!="none":
-            refs=dict(tree["m_SavedProperties"]["m_TexEnvs"])
-            ref=refs.get("_HoloTex",{}).get("m_Texture",{})
+            property_name=p.get("textureProperty","_HoloTex")
+            matches=[v for k,v in tree["m_SavedProperties"]["m_TexEnvs"] if k==property_name]
+            if len(matches)!=1:raise ValueError("Missing or ambiguous texture property: "+property_name)
+            ref=matches[0].get("m_Texture",{})
             if ref.get("m_FileID")!=0: raise ValueError("External hologram texture is not supported")
             hits=[x for x in env.objects if x.assets_file is o.assets_file and x.type.name=="Texture2D" and x.path_id==ref.get("m_PathID")]
             if len(hits)!=1: raise ValueError("Unable to resolve hologram texture")
@@ -261,17 +286,30 @@ def export_card_mod(profile, name, indices=None):
         preset=profile["presets"][a["preset"]]
         if a.get("mode","static")=="static" and preset.get("pattern","none")=="none" and not preset.get("image"):
             raise ValueError("Static recipe has no pattern: "+a["cardId"])
-    out={"format":"VCVH.RarityProfile","version":VERSION,"scope":"cards","name":name.strip(),
-         "assignments":copy.deepcopy(selected),"global":[],
-         "presets":{a["preset"]:copy.deepcopy(profile["presets"][a["preset"]]) for a in selected}}
-    return validate_profile(out)
+    modes={a.get("mode","static") for a in selected}
+    if len(modes)!=1:
+        raise ValueError("Export native and legacy static assignments separately")
+    native=modes=={"native"}
+    assignment_keys=("cardId","artId","displayName","bundle","overframeBundle","preset","mode","originalRarity","modId")
+    preset_keys=("name","native","pattern","colors","strength","floats","materialColors","image","textureProperty")
+    def only(value, keys):
+        return {k:copy.deepcopy(value[k]) for k in keys if k in value}
+    out={"format":"VCVH.RarityProfile","version":MODULE_VERSION if native else VERSION,"scope":"cards","name":name.strip(),
+         "assignments":[only(a,assignment_keys) for a in selected],"global":[],
+         "presets":{a["preset"]:only(profile["presets"][a["preset"]],preset_keys) for a in selected}}
+    validate_profile(out)
+    if len((json.dumps(out,indent=2,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8"))>64*1024*1024:
+        raise ValueError("Module exceeds 64 MiB")
+    return out
 
 def resolve_assignments(profiles, active_mods):
+    """Legacy artwork/global resolver only. Native requests cannot enter this path."""
     cards={}; global_edits={}
     for profile in profiles:
         validate_profile(profile)
         for a in profile["assignments"]:
             if a.get("modId") and a["modId"] not in active_mods: continue
+            if a.get("mode")=="native":raise ValueError("Native per-card shader binding is not established for "+a["cardId"])
             cards[a["cardId"]]=(a,profile["presets"][a["preset"]])
         for a in profile["global"]:
             global_edits[a["slot"]]=profile["presets"][a["preset"]]
@@ -288,6 +326,11 @@ def manager_plan(profiles, active_mods, winners):
     revisions=[hash_file(p) for p in profiles]
     pp=[read_json(p) for p in profiles]
     if [hash_file(p) for p in profiles]!=revisions: raise ValueError("A profile changed during resolution")
+    for profile in pp:
+        validate_profile(profile)
+        for a in profile["assignments"]:
+            if a.get("mode")=="native" and (not a.get("modId") or a["modId"] in active_mods):
+                raise ValueError("Native per-card shader binding is not established for "+a["cardId"]+"; no global edit performed")
     selections,global_edits=resolve_assignments(pp,set(active_mods))
     if global_edits: raise ValueError("Card module staging does not accept global edits")
     by_id={}
@@ -321,7 +364,13 @@ def compose(plan, destination):
     if revisions is not None and [hash_file(p) for p in plan["profiles"]]!=revisions: raise ValueError("A selected mod changed after resolution")
     profiles=[read_json(p) for p in plan["profiles"]]
     if revisions is not None and [hash_file(p) for p in plan["profiles"]]!=revisions: raise ValueError("A selected mod changed during loading")
-    selections,globals_=resolve_assignments(profiles,set(plan.get("activeMods",[])))
+    active=set(plan.get("activeMods",[]))
+    for profile in profiles:
+        validate_profile(profile)
+        for a in profile["assignments"]:
+            if a.get("mode")=="native" and (not a.get("modId") or a["modId"] in active):
+                raise ValueError("Native per-card shader binding is not established for "+a["cardId"]+"; no global edit performed")
+    selections,globals_=resolve_assignments(profiles,active)
     cards={cid:p for cid,(a,p) in selections.items()}
     native=[cid for cid,(a,p) in selections.items() if a.get("mode","static")=="native"]
     if native: raise ValueError("Native per-card shader binding is not established: "+", ".join(native)+"; no global edit performed")

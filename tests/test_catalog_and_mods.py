@@ -35,6 +35,7 @@ class Modules(unittest.TestCase):
     def module(self,cid,code,preset,mode="static",mod=""):
         p=core.initial_profile()
         p["assignments"]=[{"cardId":cid,"bundle":code,"displayName":"Card "+cid,"preset":preset,"mode":mode,"modId":mod}]
+        if mode=="native":p["assignments"][0]["originalRarity"]="normal"
         return core.export_card_mod(p,"Deck "+cid)
     def test_three_decks_are_independent_and_removal(self):
         a=self.module("1","abcd1234","ghost")
@@ -72,6 +73,17 @@ class Modules(unittest.TestCase):
             with self.assertRaises(ValueError):core.manager_plan([str(f)],[],[w,w])
             core.write_json(f,self.module("1","abcd1234","native-royal","native"))
             with self.assertRaisesRegex(ValueError,"Native per-card"):core.manager_plan([str(f)],[],[w])
+    def test_native_module_scope_and_no_static_fallback(self):
+        p=core.initial_profile()
+        p["assignments"]=[{"cardId":"1","bundle":"abcd1234","mode":"native","preset":"ghost","originalRarity":"normal","source":"private/path"},
+                          {"cardId":"1","bundle":"abcd1234","mode":"native","preset":"diamond","originalRarity":"royal"}]
+        x=core.export_card_mod(p,"Two finishes")
+        self.assertEqual(x["version"],2)
+        self.assertEqual([a["originalRarity"] for a in x["assignments"]],["normal","royal"])
+        self.assertNotIn("source",x["assignments"][0])
+        self.assertFalse(x["global"])
+        del p["assignments"][0]["originalRarity"]
+        with self.assertRaises(ValueError):core.export_card_mod(p,"Missing slot")
     def test_millennium_alias(self):
         self.assertIn("MilleniumStyle",core.STYLE_NAMES["millennium"])
         core.validate_profile(core.initial_profile())

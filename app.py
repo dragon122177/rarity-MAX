@@ -11,6 +11,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from PIL import Image, ImageTk
 import core
 import catalog
+import native_evidence
 
 class Studio(tk.Tk):
     def __init__(self):
@@ -76,7 +77,7 @@ class Studio(tk.Tk):
             w.pack(fill="x")
         ttk.Label(mid,text="Pattern strength").pack(anchor="w",pady=(8,2))
         ttk.Scale(mid,from_=0,to=1,variable=self.strength,command=lambda _:self.update_preview()).pack(fill="x")
-        ttk.Label(mid,text="Material floats / RGBA · JSON (native global)").pack(anchor="w",pady=(8,2))
+        ttk.Label(mid,text="Shader floats / RGBA / textureProperty · JSON").pack(anchor="w",pady=(8,2))
         self.props=tk.Text(mid,height=12,bg="#202d3c",fg="#e4f1fa",insertbackground="white",font=("Consolas",10))
         self.props.pack(fill="both",expand=True)
         ttk.Button(mid,text="Save changes to preset",command=lambda:self.safe(self.commit_preset)).pack(fill="x",pady=7)
@@ -97,17 +98,19 @@ class Studio(tk.Tk):
         self.results.pack(fill="both",expand=True,pady=5)
         self.result_rows={}
         row=ttk.Frame(self.assignment);row.pack(fill="x",pady=5)
-        self.mod=tk.StringVar();self.finish=tk.StringVar();self.mode=tk.StringVar(value="static")
+        self.mod=tk.StringVar();self.finish=tk.StringVar();self.mode=tk.StringVar(value="native");self.original_rarity=tk.StringVar(value="normal")
         ttk.Label(row,text="Finish").pack(side="left")
         self.assign_combo=ttk.Combobox(row,textvariable=self.finish,state="readonly",width=21)
         self.assign_combo.pack(side="left",padx=4)
         ttk.Combobox(row,textvariable=self.mode,values=["static","native"],state="readonly",width=9).pack(side="left")
-        ttk.Label(row,text="Optional mod ID").pack(side="left",padx=(8,2))
+        ttk.Label(row,text="Replace").pack(side="left",padx=(8,2))
+        ttk.Combobox(row,textvariable=self.original_rarity,values=core.ORIGINAL_RARITIES,state="readonly",width=12).pack(side="left")
+        ttk.Label(row,text="Legacy mod ID").pack(side="left",padx=(8,2))
         ttk.Entry(row,textvariable=self.mod,width=18).pack(side="left",fill="x",expand=True)
         ttk.Button(row,text="Assign selected cards",command=lambda:self.safe(self.add_assignment)).pack(side="right",padx=5)
         ttk.Label(self.assignment,text="Selected deck / mod assignments").pack(anchor="w")
-        self.cardtree=ttk.Treeview(self.assignment,columns=("name","card","bundle","mod","preset","mode"),show="headings",height=9)
-        for k,label,w in [("name","Card",240),("card","ID",65),("bundle","Bundle",100),("mod","Linked mod",115),("preset","Rarity",170),("mode","Route",85)]:
+        self.cardtree=ttk.Treeview(self.assignment,columns=("name","card","bundle","mod","preset","mode","original"),show="headings",height=9)
+        for k,label,w in [("name","Card",240),("card","ID",65),("bundle","Bundle",100),("mod","Linked mod",115),("preset","Rarity",170),("mode","Route",75),("original","Replace",105)]:
             self.cardtree.heading(k,text=label);self.cardtree.column(k,width=w,minwidth=55)
         self.cardtree.pack(fill="both",expand=True,pady=5)
         actions=ttk.Frame(self.assignment);actions.pack(fill="x")
@@ -115,7 +118,7 @@ class Studio(tk.Tk):
         ttk.Button(actions,text="Map local bundle",command=self.map_card).pack(side="left",padx=5)
         ttk.Button(actions,text="Export local plan",command=self.export_plan).pack(side="left")
         ttk.Button(actions,text="Export rarity mod",command=lambda:self.safe(self.export_rarity)).pack(side="right")
-        ttk.Label(self.assignment,text="Static: individual texture effect. Native: requested shader finish, not installable until a verified card-specific binding exists.",wraplength=880).pack(anchor="w",pady=4)
+        ttk.Label(self.assignment,text="Native recipes select the original finish; game binding is pending evidence. Legacy static is explicit, never a native fallback.",wraplength=880).pack(anchor="w",pady=4)
     def open_catalog(self):
         master=filedialog.askopenfilename(title="Artistic Studio database.db",filetypes=[("SQLite catalog","*.db"),("All files","*.*")])
         if not master:return
@@ -173,9 +176,9 @@ class Studio(tk.Tk):
             self.items.selection_set(keys.index(self.current));self.show_preset()
             if self.finish.get() not in keys:self.finish.set(keys[0])
             if self.global_finish.get() not in keys:self.global_finish.set(keys[0])
-        for tree,rows,fields in [(self.cardtree,self.p["assignments"],("displayName","cardId","bundle","modId","preset","mode")),(self.globaltree,self.p["global"],("slot","preset"))]:
+        for tree,rows,fields in [(self.cardtree,self.p["assignments"],("displayName","cardId","bundle","modId","preset","mode","originalRarity")),(self.globaltree,self.p["global"],("slot","preset"))]:
             tree.delete(*tree.get_children())
-            for i,r in enumerate(rows):tree.insert("","end",iid=str(i),values=[r.get(k,"static" if k=="mode" else r.get("cardId","") if k=="displayName" else "") for k in fields])
+            for i,r in enumerate(rows):tree.insert("","end",iid=str(i),values=[r.get(k,"static" if k=="mode" else r.get("cardId","") if k=="displayName" else "—" if k=="originalRarity" else "") for k in fields])
     def select_preset(self,_):
         sel=self.items.curselection()
         if sel:self.current=list(self.p["presets"])[sel[0]];self.show_preset()
@@ -183,7 +186,7 @@ class Studio(tk.Tk):
         p=self.p["presets"][self.current]
         self.name.set(p["name"]);self.native.set(p["native"]);self.kind.set(p.get("pattern","none"))
         self.colors.set(", ".join(p.get("colors",["#ffffff"])));self.strength.set(p.get("strength",.4))
-        self.props.delete("1.0","end");self.props.insert("1.0",json.dumps({k:p.get(k,{}) for k in ("floats","materialColors")},indent=2))
+        self.props.delete("1.0","end");self.props.insert("1.0",json.dumps({k:p.get(k,{}) for k in ("floats","materialColors")}|({"textureProperty":p["textureProperty"]} if "textureProperty" in p else {}),indent=2))
         self.update_preview()
     def draft(self):
         p=copy.deepcopy(self.p["presets"][self.current])
@@ -192,6 +195,8 @@ class Studio(tk.Tk):
     def commit_preset(self):
         p=self.draft(); props=json.loads(self.props.get("1.0","end"))
         for k in ("floats","materialColors"):p[k]=props.get(k,{})
+        if props.get("textureProperty"):p["textureProperty"]=props["textureProperty"]
+        else:p.pop("textureProperty",None)
         candidate=copy.deepcopy(self.p);candidate["presets"][self.current]=p
         core.validate_profile(candidate);self.p=candidate;self.refresh();self.status.set("Preset saved in current profile")
     def new_preset(self):
@@ -240,15 +245,19 @@ class Studio(tk.Tk):
         m=self.mod.get().strip()
         if m:core.require_id(m)
         mode=self.mode.get();preset=self.p["presets"][self.finish.get()]
+        if mode=="native" and m:raise ValueError("Native recipes are independent; leave Legacy mod ID blank")
         if mode=="static" and preset.get("pattern","none")=="none" and not preset.get("image"):
             raise ValueError("Choose a static pattern preset, or select native intent")
         if any(not c.bundle for c in cards):
             raise ValueError("A selected card does not have a verified catalog bundle code")
         for c in cards:
             a={"cardId":c.card_id,"displayName":c.name,"bundle":c.bundle,"preset":self.finish.get(),"mode":mode,"modId":m}
+            if mode=="native":a["originalRarity"]=self.original_rarity.get()
             if c.art_id.isdecimal():a["artId"]=c.art_id
             if c.overframe_bundle:a["overframeBundle"]=c.overframe_bundle
-            self.p["assignments"]=[x for x in self.p["assignments"] if (x["cardId"],x.get("modId",""))!=(c.card_id,m)]
+            self.p["assignments"]=[x for x in self.p["assignments"] if (x["cardId"],x.get("modId",""),x.get("mode","static"),x.get("originalRarity"))!=(c.card_id,m,mode,a.get("originalRarity"))]
+            if mode=="native":
+                self.p["assignments"]=[x for x in self.p["assignments"] if not (x["cardId"]==c.card_id and x.get("mode")=="native" and not x.get("originalRarity"))]
             self.p["assignments"].append(a)
         self.refresh();self.status.set(f"Assigned {len(cards)} cards")
     def remove_assignment(self):
@@ -306,7 +315,7 @@ class Studio(tk.Tk):
         path=filedialog.askopenfilename(filetypes=[("Rarity profile","*.vcvhrare *.json")])
         if path:
             def load():
-                self.p=core.validate_profile(core.read_json(path));self.profile_path=path;self.mappings={};self.current=None;self.refresh()
+                self.p=core.validate_profile(core.read_json(path));self.p["version"]=core.VERSION;self.profile_path=path;self.mappings={};self.current=None;self.refresh()
             self.safe(load)
     def save_profile(self):
         path=filedialog.asksaveasfilename(defaultextension=".vcvhrare",filetypes=[("Rarity profile","*.vcvhrare")])
@@ -340,6 +349,7 @@ def main():
     if len(sys.argv)==1: Studio().mainloop();return
     parser=argparse.ArgumentParser(description="Rarity MAX staging engine")
     subs=parser.add_subparsers(dest="cmd",required=True)
+    p=subs.add_parser("native-evidence");p.add_argument("sources",nargs="+");p.add_argument("--output",required=True)
     p=subs.add_parser("inspect");p.add_argument("source");p.add_argument("--output",required=True)
     p=subs.add_parser("compose");p.add_argument("--plan",required=True);p.add_argument("--output",required=True)
     p=subs.add_parser("new-profile");p.add_argument("--output",required=True)
@@ -348,7 +358,8 @@ def main():
     p=subs.add_parser("export-mod");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
     a=parser.parse_args()
     try:
-        if a.cmd=="inspect":core.write_json(a.output,core.inventory(a.source))
+        if a.cmd=="native-evidence":core.write_json(a.output,native_evidence.inspect_sources(a.sources))
+        elif a.cmd=="inspect":core.write_json(a.output,core.inventory(a.source))
         elif a.cmd=="compose": print(json.dumps(core.compose(core.read_json(a.plan), a.output),ensure_ascii=False))
         elif a.cmd=="compose-cards":
             request=core.read_json(a.request)
