@@ -42,10 +42,10 @@ class Profiles(unittest.TestCase):
         self.assertEqual(mod["version"],3)
         self.assertEqual(set(core.expand_original("all-native")),set(core.STYLE_NAMES))
         self.assertEqual(core.expand_original("all"),core.LEGACY_SLOTS)
-        mod["version"]=2
+        mod["version"]=2;mod.pop("moduleId")
         with self.assertRaises(ValueError):core.validate_profile(mod)
         p["assignments"][0].update(preset="native-royal",originalRarity="all")
-        old=core.export_card_mod(p,"Legacy");old["version"]=2
+        old=core.export_card_mod(p,"Legacy");old["version"]=2;old.pop("moduleId")
         core.validate_profile(old)
         self.assertEqual(core.export_card_mod(old,"Legacy again")["assignments"][0]["originalRarity"],"all")
     def test_native_ambiguity(self):

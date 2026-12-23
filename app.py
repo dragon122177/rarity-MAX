@@ -13,6 +13,7 @@ import core
 import catalog
 import native_evidence
 import native_route
+import custom_engine
 
 class Studio(tk.Tk):
     def __init__(self):
@@ -29,7 +30,7 @@ class Studio(tk.Tk):
         self.p=core.initial_profile(); self.current=None; self.original=None; self.profile_path=None; self.unity_source=None; self.source_slots=[]; self.source_properties={}; self.mappings={}; self.catalog=None; self.search_job=None
         top=ttk.Frame(self,padding=12); top.pack(fill="x")
         ttk.Label(top,text="RARITY MAX",font=("Segoe UI",23,"bold")).pack(side="left")
-        for label,fn in [("New",self.new_profile),("Open profile",self.open_profile),("Save profile",self.save_profile),("Read native source",self.read_source),("Stage patch plan",self.stage)]:
+        for label,fn in [("New",self.new_profile),("Open profile",self.open_profile),("Save profile",self.save_profile),("Read native source",self.read_source),("Stage patch plan",self.stage),("Stage custom batch",self.stage_custom_batch)]:
             ttk.Button(top,text=label,command=fn).pack(side="right",padx=3)
         self.status=tk.StringVar(value="Ready • editing visual profiles only")
         ttk.Label(self,textvariable=self.status,padding=10).pack(side="bottom",fill="x")
@@ -120,7 +121,7 @@ class Studio(tk.Tk):
         ttk.Button(actions,text="Map local bundle",command=self.map_card).pack(side="left",padx=5)
         ttk.Button(actions,text="Export local plan",command=self.export_plan).pack(side="left")
         ttk.Button(actions,text="Export rarity mod",command=lambda:self.safe(self.export_rarity)).pack(side="right")
-        ttk.Label(self.assignment,text="Native recipes select the original finish; game binding is pending evidence. Legacy static is explicit, never a native fallback.",wraplength=880).pack(anchor="w",pady=4)
+        ttk.Label(self.assignment,text="Experimental custom stage uses only free Manga routes and native shader properties. Patterns and extra shaders are not supported. No live install.",wraplength=880).pack(anchor="w",pady=4)
     def open_catalog(self):
         master=filedialog.askopenfilename(title="Artistic Studio database.db",filetypes=[("SQLite catalog","*.db"),("All files","*.*")])
         if not master:return
@@ -152,10 +153,26 @@ class Studio(tk.Tk):
         if not name:return
         pkg=core.export_card_mod(self.p,name,indices)
         pending=[a for a in pkg["assignments"] if a.get("mode","static")=="native"]
-        if pending and not messagebox.askyesno("Native intents",f"{len(pending)} native requests cannot be patched per-card yet. Export these intents without global fallback?"):
+        if pending and not messagebox.askyesno("Native intents",f"{len(pending)} native recipes will be exported independently. Live installation is not enabled; experimental staging has limited material routes. Continue?"):
             return
         path=filedialog.asksaveasfilename(defaultextension=".vcvhrare",filetypes=[("VCVH Rarity Mod","*.vcvhrare")])
         if path:core.write_json(path,pkg);self.status.set(f"Exported {len(pkg['assignments'])} selected-card recipes (no shared Unity changes)")
+    def stage_custom_batch(self):
+        batch=filedialog.askopenfilename(title="Select reviewed Mod Manager rarity batch",filetypes=[("VCVH rarity batch","*.vcvhrare-batch")])
+        if not batch:return
+        source=filedialog.askopenfilename(title="Current clean data.unity3d",filetypes=[("Unity bundle","*.unity3d")])
+        if not source:return
+        metadata=filedialog.askopenfilename(title="Matching original global-metadata.dat",filetypes=[("IL2CPP metadata","*.dat")])
+        if not metadata:return
+        assembly=filedialog.askopenfilename(title="Matching original GameAssembly.dll (read-only)",filetypes=[("DLL","*.dll")])
+        if not assembly:return
+        parent=filedialog.askdirectory(title="Choose parent for NEW custom-stage folder")
+        if not parent:return
+        dest=Path(parent)/"custom-stage"
+        if not messagebox.askyesno("Experimental custom staging","Up to two unused Manga routes; native properties only. Does not install or prove rendering. Source and DLL will remain unchanged. Continue?"):return
+        self.status.set("Staging custom material candidate...")
+        self.worker(lambda:custom_engine.stage_batch(source,batch,dest,metadata,assembly),
+                    lambda r:self.status.set(f"Candidate staged: {len(r['designs'])} custom designs. Review receipt.json; not installed."))
     def make_global(self):
         ttk.Label(self.globaltab,text="Change shared native style slots. This affects every card using that slot.").pack(anchor="w",pady=5)
         self.slot=tk.StringVar(value="normal");self.global_finish=tk.StringVar()
@@ -381,6 +398,7 @@ def main():
     p=subs.add_parser("catalog-search");p.add_argument("--database",required=True);p.add_argument("--user-db");p.add_argument("--query",default="");p.add_argument("--output",required=True)
     p=subs.add_parser("export-mod");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
     p=subs.add_parser("export-global");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
+    p=subs.add_parser("stage-custom");p.add_argument("source");p.add_argument("profiles",nargs="*");p.add_argument("--batch");p.add_argument("--metadata");p.add_argument("--assembly");p.add_argument("--output",required=True)
     p=subs.add_parser("stage-stock");p.add_argument("source");p.add_argument("profiles",nargs="+");p.add_argument("--metadata");p.add_argument("--output",required=True)
     p=subs.add_parser("compose-global");p.add_argument("--request",required=True);p.add_argument("--output",required=True)
     a=parser.parse_args()
@@ -398,6 +416,10 @@ def main():
             from dataclasses import asdict
             core.write_json(a.output,[asdict(c) for c in catalog.Catalog(a.database,a.user_db).search(a.query)])
         elif a.cmd=="export-global":core.write_json(a.output,core.export_global_mod(core.read_json(a.profile),a.name))
+        elif a.cmd=="stage-custom":
+            if bool(a.batch)==bool(a.profiles):raise ValueError("Choose either a reviewed --batch or explicit modules in priority order")
+            fn=custom_engine.stage_batch if a.batch else custom_engine.stage
+            print(json.dumps(fn(a.source,a.batch or a.profiles,a.output,a.metadata,a.assembly),ensure_ascii=False))
         elif a.cmd=="stage-stock":
             print(json.dumps(native_route.stage(a.source,a.profiles,a.output,a.metadata),ensure_ascii=False))
         elif a.cmd=="compose-global":

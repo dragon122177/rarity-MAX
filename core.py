@@ -8,6 +8,7 @@ import math
 import os
 import re
 import tempfile
+import uuid
 from pathlib import Path
 from PIL import Image, ImageColor, ImageDraw, ImageEnhance, ImageOps
 
@@ -38,6 +39,7 @@ PRESETS = {
                      "colors":["#ffe792","#b3e9ed","#dcb6ff","#ffffff"], "strength":0.38},
     "ghost": {"name":"Ghost", "native":"glossy", "floats":GHOST,
               "pattern":"rainbow", "colors":["#e4e8f5","#a7b7d4","#ffffff"], "strength":0.50},
+    "vcvh-ghost-material": {"name":"VCVH Ghost (native property experiment)", "native":"glossy", "floats":copy.deepcopy(GHOST)},
     "diamond": {"name":"Diamond", "native":"royal", "pattern":"diamond",
                 "colors":["#a0d8ed","#ffffff","#7383ad"], "strength":0.44},
     "ruby": {"name":"Ruby", "native":"royal", "pattern":"diamond",
@@ -85,6 +87,8 @@ def embedded_image(data):
 def validate_profile(p):
     if p.get("format")!="VCVH.RarityProfile" or p.get("version") not in (VERSION, 2, MODULE_VERSION):
         raise ValueError("Unsupported rarity profile")
+    if "moduleId" in p and (p["version"]!=MODULE_VERSION or not isinstance(p["moduleId"],str) or not re.fullmatch(r"[0-9a-f]{32}",p["moduleId"])):
+        raise ValueError("Invalid rarity module identifier")
     if p["version"] >= 2 and p.get("scope") not in ("cards","global"):
         raise ValueError("Native module requires an explicit module scope")
     if p.get("scope")=="global" and (p["version"]<2 or p["assignments"] or not p["global"]):
@@ -336,6 +340,7 @@ def export_card_mod(profile, name, indices=None):
     out={"format":"VCVH.RarityProfile","version":MODULE_VERSION if native else VERSION,"scope":"cards","name":name.strip(),
          "assignments":[only(a,assignment_keys) for a in selected],"global":[],
          "presets":{a["preset"]:only(profile["presets"][a["preset"]],preset_keys) for a in selected}}
+    if native:out["moduleId"]=uuid.uuid4().hex
     validate_profile(out)
     if len((json.dumps(out,indent=2,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8"))>64*1024*1024:
         raise ValueError("Module exceeds 64 MiB")
@@ -353,6 +358,7 @@ def export_global_mod(profile, name, indices=None):
          "assignments":[],"global":[{"slot":a["slot"],"preset":a["preset"]} for a in selected],
          "presets":{a["preset"]:{k:copy.deepcopy(profile["presets"][a["preset"]][k]) for k in keys
                                     if k in profile["presets"][a["preset"]]} for a in selected}}
+    out["moduleId"]=uuid.uuid4().hex
     validate_profile(out)
     if len((json.dumps(out,indent=2,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8"))>64*1024*1024:
         raise ValueError("Module exceeds 64 MiB")
