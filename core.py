@@ -75,10 +75,12 @@ def embedded_image(data):
 def validate_profile(p):
     if p.get("format")!="VCVH.RarityProfile" or p.get("version") not in (VERSION, MODULE_VERSION):
         raise ValueError("Unsupported rarity profile")
-    if p["version"] == MODULE_VERSION and p.get("scope") != "cards":
-        raise ValueError("Version 2 is a card-only module")
+    if p["version"] == MODULE_VERSION and p.get("scope") not in ("cards","global"):
+        raise ValueError("Version 2 requires an explicit module scope")
+    if p.get("scope")=="global" and (p["version"]!=MODULE_VERSION or p["assignments"] or not p["global"]):
+        raise ValueError("Global module requires only explicitly selected shared slots")
     presets=p["presets"]
-    if p["version"] == MODULE_VERSION and (not 1<=len(presets)<=512 or not 1<=len(p["assignments"])<=4096):
+    if p["version"] == MODULE_VERSION and (not 1<=len(presets)<=512 or not 1<=len(p["assignments"])+len(p["global"])<=4096):
         raise ValueError("Native module exceeds preset or assignment limits")
     for key,v in presets.items():
         require_id(key)
@@ -119,6 +121,8 @@ def validate_profile(p):
         if a.get("modId"): require_id(a["modId"])
         if a["preset"] not in presets: raise ValueError("Unknown preset")
     if p.get("scope")=="cards" and p["global"]: raise ValueError("Card-only mod cannot edit global materials")
+    if p.get("scope")=="global" and len({a["slot"] for a in p["global"]})!=len(p["global"]):
+        raise ValueError("Duplicate global slot")
     for a in p["global"]:
         if a["slot"] not in STYLE_NAMES or a["preset"] not in presets:
             raise ValueError("Unknown global slot or preset")
@@ -301,6 +305,40 @@ def export_card_mod(profile, name, indices=None):
     if len((json.dumps(out,indent=2,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8"))>64*1024*1024:
         raise ValueError("Module exceeds 64 MiB")
     return out
+
+def export_global_mod(profile, name, indices=None):
+    """Export explicit shared-finish recipes, independent of card art and installed mods."""
+    validate_profile(profile)
+    if not isinstance(name,str) or not name.strip() or len(name)>160 or any(ord(c)<32 for c in name):
+        raise ValueError("Enter a mod name (1-160 characters)")
+    selected=profile["global"] if indices is None else [profile["global"][i] for i in indices]
+    if not selected: raise ValueError("Select at least one shared finish")
+    keys=("name","native","pattern","colors","strength","floats","materialColors","image","textureProperty")
+    out={"format":"VCVH.RarityProfile","version":MODULE_VERSION,"scope":"global","name":name.strip(),
+         "assignments":[],"global":[{"slot":a["slot"],"preset":a["preset"]} for a in selected],
+         "presets":{a["preset"]:{k:copy.deepcopy(profile["presets"][a["preset"]][k]) for k in keys
+                                    if k in profile["presets"][a["preset"]]} for a in selected}}
+    validate_profile(out)
+    if len((json.dumps(out,indent=2,ensure_ascii=False,allow_nan=False)+"\n").encode("utf-8"))>64*1024*1024:
+        raise ValueError("Module exceeds 64 MiB")
+    return out
+
+
+def global_manager_plan(profiles, source):
+    """Stage explicitly global modules in Manager order: first enabled package wins.
+
+    Do not treat card-specific requests as global, even if they use the same shader.
+    The trusted caller must provide the clean current Unity file; no live writes.
+    """
+    revisions=[hash_file(p) for p in profiles]
+    parsed=[validate_profile(read_json(p)) for p in profiles]
+    if [hash_file(p) for p in profiles]!=revisions: raise ValueError("A module changed during resolution")
+    if not parsed or any(p.get("scope")!="global" for p in parsed):
+        raise ValueError("Global staging accepts only explicit global modules")
+    # Legacy compose resolves later profiles first. Reverse manager priority once.
+    return {"version":VERSION,"profiles":list(reversed(profiles)),"profileSha256":list(reversed(revisions)),
+            "activeMods":[],"cards":[],"unity":{"source":str(source),"output":"data.unity3d"}}
+
 
 def resolve_assignments(profiles, active_mods):
     """Legacy artwork/global resolver only. Native requests cannot enter this path."""

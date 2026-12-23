@@ -105,8 +105,6 @@ class Studio(tk.Tk):
         ttk.Combobox(row,textvariable=self.mode,values=["static","native"],state="readonly",width=9).pack(side="left")
         ttk.Label(row,text="Replace").pack(side="left",padx=(8,2))
         ttk.Combobox(row,textvariable=self.original_rarity,values=core.ORIGINAL_RARITIES,state="readonly",width=12).pack(side="left")
-        ttk.Label(row,text="Legacy mod ID").pack(side="left",padx=(8,2))
-        ttk.Entry(row,textvariable=self.mod,width=18).pack(side="left",fill="x",expand=True)
         ttk.Button(row,text="Assign selected cards",command=lambda:self.safe(self.add_assignment)).pack(side="right",padx=5)
         ttk.Label(self.assignment,text="Selected deck / mod assignments").pack(anchor="w")
         self.cardtree=ttk.Treeview(self.assignment,columns=("name","card","bundle","mod","preset","mode","original"),show="headings",height=9)
@@ -165,7 +163,18 @@ class Studio(tk.Tk):
         self.globaltree=ttk.Treeview(self.globaltab,columns=("slot","preset"),show="headings")
         for k in ("slot","preset"):self.globaltree.heading(k,text=k.title())
         self.globaltree.pack(fill="both",expand=True,pady=10)
-        ttk.Button(self.globaltab,text="Remove selected",command=self.remove_global).pack(anchor="w")
+        buttons=ttk.Frame(self.globaltab);buttons.pack(fill="x")
+        ttk.Button(buttons,text="Remove selected",command=self.remove_global).pack(side="left")
+        ttk.Button(buttons,text="Export global rarity mod",command=lambda:self.safe(self.export_global_rarity)).pack(side="right")
+    def export_global_rarity(self):
+        indices=[int(i) for i in self.globaltree.selection()] or None
+        if indices is None and not messagebox.askyesno("Export shared finishes","Export all configured shared finishes? These target every card using the selected original slots."):return
+        self.commit_preset()
+        name=simpledialog.askstring("Global rarity mod","Mod name")
+        if not name:return
+        pkg=core.export_global_mod(self.p,name,indices)
+        path=filedialog.asksaveasfilename(defaultextension=".vcvhrare",filetypes=[("VCVH Rarity Mod","*.vcvhrare")])
+        if path:core.write_json(path,pkg);self.status.set("Exported explicit global finish recipes; no game files changed")
     def refresh(self):
         keys=list(self.p["presets"])
         self.items.delete(0,"end")
@@ -245,7 +254,7 @@ class Studio(tk.Tk):
         m=self.mod.get().strip()
         if m:core.require_id(m)
         mode=self.mode.get();preset=self.p["presets"][self.finish.get()]
-        if mode=="native" and m:raise ValueError("Native recipes are independent; leave Legacy mod ID blank")
+        if mode=="native" and m:raise ValueError("Native recipes are independent of artwork mods")
         if mode=="static" and preset.get("pattern","none")=="none" and not preset.get("image"):
             raise ValueError("Choose a static pattern preset, or select native intent")
         if any(not c.bundle for c in cards):
@@ -315,7 +324,7 @@ class Studio(tk.Tk):
         path=filedialog.askopenfilename(filetypes=[("Rarity profile","*.vcvhrare *.json")])
         if path:
             def load():
-                self.p=core.validate_profile(core.read_json(path));self.p["version"]=core.VERSION;self.profile_path=path;self.mappings={};self.current=None;self.refresh()
+                self.p=core.validate_profile(core.read_json(path));self.p["version"]=core.VERSION;self.p.pop("scope",None);self.profile_path=path;self.mappings={};self.current=None;self.refresh()
             self.safe(load)
     def save_profile(self):
         path=filedialog.asksaveasfilename(defaultextension=".vcvhrare",filetypes=[("Rarity profile","*.vcvhrare")])
@@ -356,6 +365,8 @@ def main():
     p=subs.add_parser("compose-cards");p.add_argument("--request",required=True);p.add_argument("--output",required=True)
     p=subs.add_parser("catalog-search");p.add_argument("--database",required=True);p.add_argument("--user-db");p.add_argument("--query",default="");p.add_argument("--output",required=True)
     p=subs.add_parser("export-mod");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
+    p=subs.add_parser("export-global");p.add_argument("--profile",required=True);p.add_argument("--name",required=True);p.add_argument("--output",required=True)
+    p=subs.add_parser("compose-global");p.add_argument("--request",required=True);p.add_argument("--output",required=True)
     a=parser.parse_args()
     try:
         if a.cmd=="native-evidence":core.write_json(a.output,native_evidence.inspect_sources(a.sources))
@@ -369,6 +380,12 @@ def main():
         elif a.cmd=="catalog-search":
             from dataclasses import asdict
             core.write_json(a.output,[asdict(c) for c in catalog.Catalog(a.database,a.user_db).search(a.query)])
+        elif a.cmd=="export-global":core.write_json(a.output,core.export_global_mod(core.read_json(a.profile),a.name))
+        elif a.cmd=="compose-global":
+            request=core.read_json(a.request)
+            if request.get("version")!=core.VERSION:raise ValueError("Unsupported manager request")
+            plan=core.global_manager_plan(request["profiles"],request["source"])
+            print(json.dumps(core.compose(plan,a.output),ensure_ascii=False))
         elif a.cmd=="export-mod":core.write_json(a.output,core.export_card_mod(core.read_json(a.profile),a.name))
         else:core.write_json(a.output,core.initial_profile())
     except Exception as e:

@@ -84,6 +84,25 @@ class Modules(unittest.TestCase):
         self.assertFalse(x["global"])
         del p["assignments"][0]["originalRarity"]
         with self.assertRaises(ValueError):core.export_card_mod(p,"Missing slot")
+    def test_global_module_export_and_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths=[]
+            for name,preset in (("A","ghost"),("B","native-royal")):
+                p=core.initial_profile()
+                p["global"]=[{"slot":"normal","preset":preset}]
+                p["assignments"]=[{"cardId":"123","bundle":"abcd1234","mode":"native","originalRarity":"normal","preset":"diamond"}]
+                module=core.export_global_mod(p,name)
+                self.assertEqual(module["scope"],"global")
+                self.assertEqual(module["assignments"],[])
+                self.assertEqual(set(module["presets"]),{preset})
+                path=Path(tmp)/(name+".vcvhrare");core.write_json(path,module);paths.append(str(path))
+            request=core.global_manager_plan(paths,"clean-data.unity3d")
+            self.assertEqual(request["profiles"],list(reversed(paths)))
+            _,edits=core.resolve([core.read_json(p) for p in request["profiles"]],set())
+            self.assertEqual(edits["normal"]["name"],"Ghost")
+            card=Path(tmp)/"card.vcvhrare"
+            core.write_json(card,self.module("1","abcd1234","native-royal","native"))
+            with self.assertRaises(ValueError):core.global_manager_plan([paths[0],str(card)],"clean")
     def test_millennium_alias(self):
         self.assertIn("MilleniumStyle",core.STYLE_NAMES["millennium"])
         core.validate_profile(core.initial_profile())
